@@ -82,6 +82,12 @@ here before writing GDScript against "what the docs say".
   `ediv`/`emod` when Euclidean semantics are needed.
 - **Any method call** (`.normalized()` etc.) is not a constant expression in a
   `const` initializer — bake pre-computed literals.
+- **Calling an `async` function without `await` silently abandons its tail** —
+  it runs to the first `await` and suspends forever (empirically verified:
+  `m7_check.gd` called `_test_extremes()` — which awaits `process_frame`
+  internally — unawaited, so its last two checks never ran and the harness
+  still reported success). In `--script` SceneTree harnesses, every async test
+  function must be `await`ed at the call site.
 - `:=` **cannot infer** through Variant/Dictionary access or untyped members
   (`_provider.date_to_jd(…)` → Variant). Spell the type
   (`var x: PackedFloat64Array = …`) or use untyped `var x =`.

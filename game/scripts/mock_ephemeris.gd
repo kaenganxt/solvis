@@ -40,7 +40,10 @@ const PLUTO := 999
 const VOYAGER1 := -31
 
 ## Deterministic render order (Dictionary iteration order is not guaranteed).
-const ORDER := [SUN, MERCURY, VENUS, EMB, EARTH, MOON, MARS, JUPITER, SATURN, URANUS, NEPTUNE, PLUTO, VOYAGER1]
+## EMB (id 3, Earth–Moon barycenter) is deliberately NOT listed: it is a
+## reference point, not a body — the selectable catalog excludes it (its
+## BODIES entry stays as harmless data).
+const ORDER := [SUN, MERCURY, VENUS, EARTH, MOON, MARS, JUPITER, SATURN, URANUS, NEPTUNE, PLUTO, VOYAGER1]
 
 ## id -> catalogue entry. a_km/e/period_days/phase0/incl_deg are approximate
 ## J2000 values; phase0 is the mean anomaly at J2000 (radians). The colour

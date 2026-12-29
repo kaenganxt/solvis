@@ -174,13 +174,16 @@ impl Catalog {
         self.by_id.is_empty()
     }
 
-    /// The default planetary set for the visualiser (Sun + 8 planets + Pluto).
+    /// The default planetary set for the visualiser (Sun + 8 planets + Moon +
+    /// Pluto). EMB (id 3, Earth–Moon barycenter) is deliberately absent: it is
+    /// a reference point, not a body, so it is never selectable/renderable —
+    /// `meta(3)` reports `found:false` and the add-by-ID path refuses it too.
+    /// The [`BodyId::EMB`] constant stays (objdata tests / MB catalog use it).
     pub fn default_planetary() -> Self {
         let mut c = Catalog::new();
         c.insert(Body::new(BodyId::SUN, "Sun", BodyKind::Star));
         c.insert(Body::new(BodyId::MERCURY, "Mercury", BodyKind::Planet));
         c.insert(Body::new(BodyId::VENUS, "Venus", BodyKind::Planet));
-        c.insert(Body::new(BodyId::EMB, "Earth-Moon Barycenter", BodyKind::Planet));
         c.insert(Body::new(BodyId::EARTH, "Earth", BodyKind::Planet));
         c.insert(Body::new(BodyId::MOON, "Moon", BodyKind::Moon));
         c.insert(Body::new(BodyId::MARS, "Mars", BodyKind::Planet));

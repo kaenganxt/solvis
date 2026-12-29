@@ -6,11 +6,12 @@ extends SceneTree
 ##       Sun at origin, Earth ~1 AU, Moon bound to Earth. Interpolation is
 ##       NOT tested here: Rust owns it (solvis-core/src/interp.rs, covered by
 ##       `cargo test`), so the GDScript interp.gd port was removed (D58).
-##   (b) SolarSystem3D.tscn — 13 bodies with node+label, SunLight + camera
-##       rig (M7: CameraRig.tscn owns the follow/free cameras; this gate
-##       checks the rig's active camera), orbit meshes (1 LINE_STRIP surface,
-##       257 vertices, closed), radius clamps, and the camera-relative
-##       invariant (focus -> local ~0).
+##   (b) SolarSystem3D.tscn — 12 bodies with node+label (EMB excluded: a
+##       barycenter, not a body), SunLight + camera rig (M7: CameraRig.tscn
+##       owns the follow/free cameras; this gate checks the rig's active
+##       camera), orbit meshes (1 LINE_STRIP surface, 257 vertices, closed),
+##       radius clamps, and the focus invariant (focus -> camera lands
+##       OUTSIDE the body at its focus standoff).
 ##
 ## Run:  timeout 60 godot --headless --path game --script res://tests/m5_check.gd
 ## Exit code 0 = every check passed.
@@ -172,7 +173,8 @@ func _test_scene() -> void:
 	if sys.get_body_node(Mock.SUN) == null:
 		return
 
-	# 1. All 13 bodies: mesh node + correctly-named label, under UniverseRoot.
+	# 1. All 12 bodies (EMB excluded — barycenter, not selectable): mesh node +
+	#    correctly-named label, under UniverseRoot.
 	var uni = sys.universe_root()
 	_check(uni != null and uni.is_inside_tree(), "UniverseRoot exists and is in the tree")
 	var body_count := 0
@@ -267,16 +269,30 @@ func _test_scene() -> void:
 		"Earth radius (%s u) stays inside the Moon orbit line (%s u) — the EXAG ceiling"
 		% [str(earth_r), str(ring_units)])
 
-	# 5. Camera-relative invariant: focusing a body collapses its local position
-	#    to ~0, and the body ends up sitting exactly at the camera.
+	# 5. Focus invariant: focusing a body lands the camera OUTSIDE the sphere
+	#    at a size-appropriate standoff (radius × FOCUS_RADIUS_FACTOR, floored
+	#    at FOCUS_MIN_DISTANCE) — the old distance-0 focus parked the camera
+	#    INSIDE the body (the reported bug).
 	sys.focus_body(Mock.EARTH)
 	var earth_local = sys.get_body_node(Mock.EARTH).position
-	_check(earth_local.length() < 1e-3,
-		"focus_body(Earth): Earth local position ~0 (%s units)" % str(earth_local.length()))
+	var expect_d: float = maxf(
+		float(sys.get_body_node(Mock.EARTH).mesh.radius) * Sys.FOCUS_RADIUS_FACTOR,
+		Sys.FOCUS_MIN_DISTANCE)
+	_check(absf(earth_local.length() - expect_d) < 1e-2,
+		"focus_body(Earth): Earth local sits at the focus standoff %s u (got %s)"
+		% [str(expect_d), str(earth_local.length())])
 	var earth_global = sys.get_body_node(Mock.EARTH).global_position
 	var cam_global = cam.global_position
-	_check(earth_global.distance_to(cam_global) < 1e-3,
-		"focused body sits at the camera (gap %s units)" % str(earth_global.distance_to(cam_global)))
+	_check(earth_global.distance_to(cam_global) > earth_r,
+		"focused camera sits OUTSIDE Earth (gap %s u > radius %s u)"
+		% [str(earth_global.distance_to(cam_global)), str(earth_r)])
+	# The standoff direction holds a constant elevation over the ecliptic floor
+	# (scene X–Y plane): the body→camera view direction's z component is
+	# sin(FOLLOW_ELEVATION_DEG) regardless of where the camera started from.
+	var dir = (cam_global - earth_global).normalized()
+	var el: float = asin(clampf(dir.z, -1.0, 1.0))
+	_check(absf(rad_to_deg(el) - float(rig.FOLLOW_ELEVATION_DEG)) < 0.5,
+		"follow view holds the constant ecliptic elevation (%.1f deg)" % rad_to_deg(el))
 
 	# 6. Orbit meshes survive camera moves (rebuilt in place, not duplicated).
 	var earth_orbit = sys.get_orbit_mesh(Mock.EARTH)

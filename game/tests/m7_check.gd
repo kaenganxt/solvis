@@ -9,23 +9,27 @@ extends SceneTree
 ##       at startup; the scene binds its `_state_units` as the rig's body
 ##       provider (rig.body_position == scene._state_units).
 ##   (b) Standalone rig (fake provider): follow-snap lands the camera exactly
-##       on body + view_dir*distance; the critically damped spring converges
-##       onto a target that MOVES (body drift with the sim clock).
+##       on body + view_dir*distance, with view_dir snapped to the constant
+##       ecliptic elevation (FOLLOW_ELEVATION_DEG over the scene X–Y plane);
+##       the critically damped spring converges onto a target that MOVES
+##       (body drift with the sim clock).
 ##   (c) Animated focus transitions: smoothstep approach is monotonic, lands
 ##       on the target, then hands the camera to the spring.
-##   (d) Free camera: mode switch flips `current` with position/orientation
-##       continuity; move_free glides along the camera basis; apply_look
-##       rotates yaw/pitch (pitch clamped at ±89°); ESC hands control back.
-##       (Mouse-look gating is capture-only; headless mouse_mode is a no-op —
-##       probe-verified — so capture state is printed, not asserted.)
+##   (d) Free camera (ecliptic frame): mode switch flips `current` with
+##       position/orientation continuity (forward axis re-expressed as ecliptic
+##       yaw about +Z + pitch toward +Z — Godot's +Y up lies IN the plane);
+##       move_free is floor-projected (ecliptic-plane movement only);
+##       apply_look rotates yaw/pitch (pitch clamped at ±89°); ESC hands
+##       control back. (Mouse-look gating is capture-only; headless mouse_mode
+##       is a no-op — probe-verified — so capture state is printed, not asserted.)
 ##   (e) SolarSystem3D integration: rig + CameraUI children; opening framing
-##       (0, 600, 1290) parked and FRAME-STABLE; focus_body(Earth) collapses
-##       Earth to local ~0 and onto the camera (the m5 invariant, now through
-##       the rig); orbit meshes survive camera moves (translate, not rebuild);
-##       camera_moved re-anchors bodies + orbit-line offsets; panel wiring
-##       (mode toggle, distance slider, target readout, no-signal sync).
+##       (0, 600, 1290) parked and FRAME-STABLE; focus_body(Earth) lands the
+##       camera OUTSIDE Earth at its focus standoff (the m5 invariant, now
+##       through the rig); orbit meshes survive camera moves (translate, not
+##       rebuild); camera_moved re-anchors bodies + orbit-line offsets; panel
+##       wiring (mode toggle, distance slider, target readout, no-signal sync).
 ##   (f) Scale at extremes: distance clamps [0, 10 000 u]; focus/zoom snap on
-##       ALL 13 catalog bodies; far plane covers 2× the Pluto-range geometry;
+##       ALL 12 catalog bodies; far plane covers 2× the Pluto-range geometry;
 ##       camera parked at Pluto at max zoom keeps every body local position
 ##       finite and float32-sane (< 1e6 units).
 ##
@@ -69,7 +73,10 @@ func _initialize() -> void:
 	await _test_scene_integration()
 
 	# (f) scale at extremes (reuses the scene instance from (e), last).
-	_test_extremes()
+	# NB: _test_extremes awaits process_frame internally — it MUST be awaited
+	# here (an unawaited async call abandons its tail: the final two checks
+	# would silently never run).
+	await _test_extremes()
 
 	_finish()
 
@@ -152,17 +159,28 @@ func _test_spring(rig, fake) -> void:
 	rig.snap_camera_to(Vector3(500.0, 300.0, 400.0))
 	_check(rig.get("follow_id") == -1, "snap_camera_to parks with no follow target")
 
-	# Snap: camera lands exactly on body + view_dir * distance (view_dir =
-	# normalize(camera - body) — approach from where the camera was).
+	# Snap: camera lands exactly on body + view_dir * distance. view_dir is
+	# NOT simply normalize(camera - body): every follow session snaps its
+	# elevation to FOLLOW_ELEVATION_DEG over the ecliptic (scene X–Y) plane,
+	# keeping the azimuth of the approach — the constant viewing angle the
+	# users asked for. Parked at (500, 300, 400), Earth at (100, 0, 0):
+	# azimuth atan2(300, 400), elevation 20°.
 	rig.follow_body(Mock.EARTH, 100.0, false)
 	var body: Vector3 = fake.pos(Mock.EARTH)
-	var dir: Vector3 = (Vector3(500.0, 300.0, 400.0) - body).normalized()
-	var target: Vector3 = body + dir * 100.0
 	var cam: Vector3 = rig.get("_camera").position
-	_check(cam.distance_to(target) < 1e-3,
+	var view: Vector3 = (cam - body).normalized()
+	var el: float = rad_to_deg(asin(clampf(view.z, -1.0, 1.0)))
+	_check(absf(el - float(rig.FOLLOW_ELEVATION_DEG)) < 1e-3,
+		"follow view snaps to the constant ecliptic elevation (%.2f deg)" % el)
+	var az: float = atan2(view.y, view.x)
+	_check(absf(az - atan2(300.0, 400.0)) < 1e-3,
+		"elevation snap preserves the approach azimuth (%.2f rad)" % az)
+	var target: Vector3 = body + view * 100.0
+	_check(cam.distance_to(target) < 1e-4,
 		"follow snap lands on body + dir*distance (gap %s)" % str(cam.distance_to(target)))
 
-	# Distance 0 = ride the body (the focus_body contract): camera exactly on it.
+	# Distance 0 = ride the body (rig-level contract, kept for the slider's
+	# lower edge): camera exactly on the body, orientation untouched.
 	rig.follow_body(Mock.EARTH, 0.0, false)
 	cam = rig.get("_camera").position
 	_check(cam.distance_to(body) < 1e-4,
@@ -201,8 +219,10 @@ func _test_transition(rig, fake) -> void:
 	rig.follow_body(Mock.EARTH, 120.0, true)
 	_check(bool(rig.get("_transition_active")), "animated follow starts a transition")
 
+	# The transition target uses the rig's elevation-snapped view direction
+	# (read from the rig — the snap itself is asserted in (b)).
 	var body: Vector3 = fake.pos(Mock.EARTH)
-	var dir: Vector3 = (Vector3(0.0, 0.0, 800.0) - body).normalized()
+	var dir: Vector3 = rig.get("_offset_dir") # untyped: the snapped view dir
 	var target: Vector3 = body + dir * 120.0
 	var cam: Vector3 = rig.get("_camera").position
 	var d_start: float = cam.distance_to(target)
@@ -234,40 +254,61 @@ func _test_transition(rig, fake) -> void:
 # --- (d) free camera -----------------------------------------------------------------
 
 func _test_free_camera(rig) -> void:
-	print("--- (d) free camera (modes, movement, mouse look, ESC) ---")
+	print("--- (d) free camera (ecliptic frame: modes, floor-walk, mouse look, ESC) ---")
 	rig.snap_camera_to(Vector3(0.0, 0.0, 800.0))
+	var follow_cam = rig.get("_camera")
+	# Deterministic start: park the follow camera LEVEL over the ecliptic
+	# (looking along scene +X, up = the ecliptic normal +Z), so the
+	# continuity extraction into ecliptic yaw/pitch is exactly assertable.
+	follow_cam.look_at(Vector3(1.0, 0.0, 800.0), Vector3(0.0, 0.0, 1.0))
 	rig.set_mode("free")
 	_check(rig.get("mode") == "free", "set_mode(free) flips the mode")
 	var free_cam = rig.get("_free_camera")
-	var follow_cam = rig.get("_camera")
 	_check(free_cam.current == true and follow_cam.current == false,
 		"free camera is current, follow camera is not")
 	var pos: Vector3 = free_cam.position
 	_check(pos.distance_to(Vector3(0.0, 0.0, 800.0)) < 1e-6,
 		"free camera inherits the parked spot (continuity, no view jump)")
 
-	# Movement: one second of W (local -Z) at base speed 60 u/s => 1 unit
-	# along the camera's forward axis (basis rotation — headless Shift is
-	# not pressed, so the speed is the deterministic base).
+	# Orientation continuity: the old basis's forward axis (scene +X here)
+	# re-expresses as ecliptic yaw 0 / pitch 0 — yaw about the +Z normal,
+	# pitch toward +Z (NOT Godot's +Y, which lies IN the ecliptic).
+	_check(absf(float(rig.get("_yaw"))) < 1e-5 and absf(float(rig.get("_pitch"))) < 1e-5,
+		"level ecliptic view extracts to yaw 0 / pitch 0")
+	var fwd0: Vector3 = free_cam.basis * Vector3(0.0, 0.0, -1.0)
+	_check(fwd0.distance_to(Vector3(1.0, 0.0, 0.0)) < 1e-5,
+		"free camera keeps the inherited forward axis (%s)" % str(fwd0))
+
+	# Movement is FLOOR-PROJECTED: one second of W (local -Z) at base speed
+	# 60 u/s walks 60 units along the ecliptic plane — zero out-of-plane
+	# component, the first-person "walk on the floor" behaviour (headless
+	# Shift is not pressed, so the speed is the deterministic base).
 	var before: Vector3 = free_cam.position
 	rig.move_free(Vector3(0.0, 0.0, -1.0), 1.0)
 	var moved: Vector3 = free_cam.position - before
-	_check(moved.length() > 0.5,
-		"move_free(W, 1 s) glides ~1 unit along the basis (%s)" % str(moved.length()))
+	_check(moved.z == 0.0,
+		"move_free walks on the ecliptic floor only (z delta %s)" % str(moved.z))
+	_check(absf(moved.length() - float(rig.FREE_MOVE_SPEED)) < 1e-3,
+		"move_free(W, 1 s) walks the base speed along the floor (%s u)" % str(moved.length()))
 
-	# Mouse look: yaw right (screen +x) rotates the forward axis toward +X
-	# (probe-verified convention: yaw -90deg... yaw NEGATIVE points forward
-	# at +X), pitch clamps at +89 deg.
+	# Mouse look: dragging right (screen +x) DEcreases yaw, swinging the
+	# forward axis toward -Y — the ecliptic "right" of a +X view.
+	var yaw0: float = float(rig.get("_yaw"))
 	rig.apply_look(100.0, 0.0)
 	var fwd: Vector3 = free_cam.basis * Vector3(0.0, 0.0, -1.0)
-	_check(fwd.x > 0.2,
-		"apply_look right-turns the forward axis (x %.3f > 0.2)" % fwd.x)
+	_check(absf(float(rig.get("_yaw")) - (yaw0 - 100.0 * float(rig.MOUSE_LOOK_SENSITIVITY))) < 1e-9,
+		"apply_look right-turns the ecliptic yaw (%.4f rad)" % float(rig.get("_yaw")))
+	_check(fwd.y < -0.2 and absf(fwd.z) < 1e-5,
+		"right-turn swings the forward axis toward -Y, level (y %.3f z %.3f)" % [fwd.y, fwd.z])
+
+	# Pitch clamp at +89°: the forward axis tilts toward the ecliptic normal
+	# (scene +Z), never past vertical (look_at-style gimbal guard).
 	rig.apply_look(0.0, -1e6)
-	_check(absf(float(rig.get("_pitch")) - deg_to_rad(89.0)) < 1e-3 and fwd.y >= 0.0,
+	_check(absf(float(rig.get("_pitch")) - float(rig.MAX_PITCH)) < 1e-3,
 		"pitch clamps at +89 deg (look_at-style gimbal guard)")
 	fwd = free_cam.basis * Vector3(0.0, 0.0, -1.0)
-	_check(fwd.y > 0.9,
-		"clamped pitch points the forward axis nearly straight up (y %.3f)" % fwd.y)
+	_check(fwd.z > 0.9,
+		"clamped pitch points the forward axis at the ecliptic normal (z %.3f)" % fwd.z)
 
 	# ESC hands control back to follow mode (capture release hatch).
 	var esc := InputEventKey.new()
@@ -322,18 +363,23 @@ func _test_scene_integration() -> void:
 	_check(_sys.active_camera().position.distance_to(cam) < 1e-6,
 		"parked camera is frame-stable (no spring drift while untracked)")
 
-	# 2. focus_body(Earth): the m5 camera-relative invariant, through the rig —
-	#    Earth collapses to local ~0 AND sits exactly at the camera.
+	# 2. focus_body(Earth): the camera lands OUTSIDE Earth at its focus
+	#    standoff (radius × FOCUS_RADIUS_FACTOR, floored at FOCUS_MIN_DISTANCE)
+	#    — never inside the sphere (the old distance-0 focus did). Earth
+	#    renders at 3.19 u, so the 20 u floor is what lands it.
 	_sys.focus_body(Mock.EARTH)
 	var earth_local: Vector3 = _sys.get_body_node(Mock.EARTH).position
-	_check(earth_local.length() < 1e-3,
-		"focus_body(Earth): Earth local position ~0 (%s u)" % str(earth_local.length()))
+	var earth_r: float = _sys.get_body_node(Mock.EARTH).mesh.radius
+	var focus_d: float = float(rig.get("follow_distance"))
+	_check(absf(earth_local.length() - focus_d) < 1e-2,
+		"focus_body(Earth): Earth local sits at the focus standoff (%s u)" % str(earth_local.length()))
 	var earth_global: Vector3 = _sys.get_body_node(Mock.EARTH).global_position
 	var cam_global: Vector3 = _sys.active_camera().global_position
-	_check(earth_global.distance_to(cam_global) < 1e-3,
-		"focused body sits at the camera (gap %s u)" % str(earth_global.distance_to(cam_global)))
-	_check(int(rig.get("follow_id")) == Mock.EARTH and float(rig.get("follow_distance")) == 0.0,
-		"focus_body rides the body: follow_id=Earth, distance 0")
+	_check(earth_global.distance_to(cam_global) > earth_r,
+		"focused camera sits OUTSIDE Earth (gap %s u > radius %s u)"
+		% [str(earth_global.distance_to(cam_global)), str(earth_r)])
+	_check(int(rig.get("follow_id")) == Mock.EARTH and absf(focus_d - 20.0) < 1e-6,
+		"focus_body(Earth) lands at the 20 u floor: follow_id=Earth, distance 20")
 
 	# 3. Orbit meshes survive camera moves (M7 translates them instead of
 	#    re-sampling — still exactly one surface, 257 verts, no duplicates).
@@ -374,9 +420,10 @@ func _test_scene_integration() -> void:
 	_check(absf(float(rig.get("follow_distance")) - 100.0) < 1e-6,
 		"distance slider maps log10 value -> units (2.0 -> 100 u)")
 
-	_sys.focus_body(Mock.EARTH) # follow_changed: riding state
-	_check(absf(float(slider.value) - 0.0) < 1e-6 and String(label.text).contains("riding"),
-		"riding state syncs slider to 0 and the readout says 'riding' (got '%s')" % label.text)
+	_sys.focus_body(Mock.EARTH) # follow_changed: focus standoff, NOT riding
+	_check(absf(float(slider.value) - log(20.0) / 2.3025850929933682) < 0.01
+		and String(label.text).contains("Earth") and not String(label.text).contains("riding"),
+		"focus at 20 u syncs slider to log10(20)~1.30 and names Earth (got '%s')" % label.text)
 	rig.follow_body(Mock.EARTH, 100.0, false)
 	_check(absf(float(slider.value) - 2.0) < 1e-6 and String(label.text).contains("Earth"),
 		"follow at 100 u syncs slider (2.0) and names the target (got '%s')" % label.text)

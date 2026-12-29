@@ -82,6 +82,19 @@ const MIN_RADIUS_UNITS := 0.5
 ## sane glowing disc (~118 px tall in the default framing).
 const MAX_RADIUS_UNITS := 100.0
 
+## Focus landing distance: focusing a body lands the camera at
+## radius × FOCUS_RADIUS_FACTOR, floored at FOCUS_MIN_DISTANCE — big bodies
+## (the Sun: 100 u → 400 u) get room, tiny ones (Moon: 0.87 u) still get a
+## sane standoff instead of the camera landing INSIDE the sphere (the old
+## distance-0 focus). 1 u = 100 000 km.
+const FOCUS_RADIUS_FACTOR := 4.0
+const FOCUS_MIN_DISTANCE := 20.0
+
+## Label standoff above the body along the ecliptic normal: text height
+## (font_size 32 × pixel_size 0.02 = 0.64 u) plus a gap, so the billboarded
+## name never overlaps the sphere it labels.
+const LABEL_STANDOFF := 2.0
+
 ## Orbit line sampling: one full revolution of each body's (mock) orbit, closed
 ## so the last vertex equals the first (LINE_STRIP seam).
 const ORBIT_SAMPLES := 256
@@ -256,7 +269,11 @@ func _add_body(id: int, meta: Dictionary = {}) -> void:
 	node.material_override = mat
 	_universe_root.add_child(node)
 
-	# Label: billboarded text floating just above the body.
+	# Label: billboarded text floating above the body along the ECLIPTIC
+	# normal (scene +Z — the local "up" of the orbital plane), not along
+	# Godot's +Y: the old +Y offset put the label sideways in screen space
+	# where sphere geometry clipped it. no_depth_test keeps it visible from
+	# every angle (billboard + depth test hid labels inside the sphere).
 	var label := Label3D.new()
 	label.name = "Label"
 	label.text = _body_name(id, meta)
@@ -267,8 +284,10 @@ func _add_body(id: int, meta: Dictionary = {}) -> void:
 	# constants exist for it, so use the literal).
 	label.billboard = 1
 	label.outline_size = 8
-	# Offset the label above the sphere by the rendered radius + a margin.
-	label.position = Vector3(0.0, r + 0.5, 0.0)
+	label.no_depth_test = true
+	# Standoff = radius + text height (font_size 32 × pixel_size 0.02 = 0.64 u)
+	# + gap, along the ecliptic normal (body nodes carry an identity basis).
+	label.position = Vector3(0.0, 0.0, r + LABEL_STANDOFF)
 	node.add_child(label)
 
 	var layer := _layer_for(id, meta)
@@ -424,8 +443,8 @@ func _on_camera_moved(pos: Vector3) -> void:
 	if delta != Vector3.ZERO:
 		_shift_orbit_lines(delta)
 	# Body local positions are camera-relative, so they must be recomputed
-	# against the new anchor. This is what makes focus_body() collapse the
-	# followed body to local ~0.
+	# against the new anchor. A focused body sits at its focus standoff from
+	# the camera (local = -view_dir * distance), not collapsed to ~0.
 	_refresh_positions()
 
 ## Translate every orbit-line node by -delta (the bake is camera-relative:
@@ -435,14 +454,20 @@ func _shift_orbit_lines(delta: Vector3) -> void:
 		var node: MeshInstance3D = _orbit_nodes[id]
 		node.position -= delta
 
-## Move the camera onto body `id` (follow mode). M7: this is the rig's
-## focus-snap — camera lands exactly ON the body (distance 0, so the body's
-## local position collapses to ~0 — the camera-relative invariant the M5
-## harness checks) and follow tracking starts: the spring keeps the camera
-## riding the body as the sim clock moves it. The distance slider (or
-## follow_body with distance > 0) glides the camera back off the body.
+## Move the camera to a size-appropriate distance from body `id` (follow
+## mode): distance = rendered radius × FOCUS_RADIUS_FACTOR, floored at
+## FOCUS_MIN_DISTANCE — the camera lands OUTSIDE the sphere (never inside the
+## Sun, as the old distance-0 focus did) at a constant elevation over the
+## ecliptic, and follow tracking starts: the spring keeps the camera at that
+## standoff as the sim clock moves the body. The distance slider (or
+## follow_body with an explicit distance) adjusts it from there.
 func focus_body(id: int) -> void:
-	_camera_rig.follow_body(id, 0.0, false)
+	var rec = _bodies.get(id) # untyped: unknown ids are legal here
+	var distance: float = _camera_rig.DEFAULT_FOLLOW_DISTANCE
+	if rec != null:
+		var r: float = rec["radius_units"]
+		distance = maxf(float(r) * FOCUS_RADIUS_FACTOR, FOCUS_MIN_DISTANCE)
+	_camera_rig.follow_body(id, distance, false)
 
 ## The rig's active camera (follow camera in follow mode, free camera in
 ## free mode). Harnesses and later milestones render/report through this.

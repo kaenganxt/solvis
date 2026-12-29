@@ -85,11 +85,14 @@ func _test_mock_provider() -> void:
 		return
 
 	# Catalog: ids == Mock.ORDER (deterministic build order), view entries well-formed.
+	# EMB (id 3, Earth–Moon barycenter) is deliberately NOT selectable — a
+	# reference point, not a body.
 	var ids = mp.catalog_ids()
-	_check(ids == Mock.ORDER, "catalog_ids() == Mock.ORDER (13 bodies, deterministic)")
-	_check(ids.size() == 13, "catalog has 13 ids (12 planetary + Voyager 1)")
+	_check(ids == Mock.ORDER, "catalog_ids() == Mock.ORDER (12 bodies, deterministic)")
+	_check(ids.size() == 12, "catalog has 12 ids (11 planetary + Voyager 1)")
+	_check(not ids.has(Mock.EMB), "EMB (id 3) is NOT a selectable catalog body")
 	var entries = mp.catalog_view()
-	_check(entries.size() == 13, "catalog_view() has one entry per id")
+	_check(entries.size() == 12, "catalog_view() has one entry per id")
 	var e0: Dictionary = entries[0]
 	_check(int(e0["id"]) == Mock.SUN and String(e0["name"]) == "Sun" and String(e0["kind"]) == "star",
 		"first entry is the Sun (star)")
@@ -179,12 +182,15 @@ func _test_backend_provider() -> void:
 		"meta(301) found: Moon (kind 'moon')")
 	var m400: Dictionary = bp.meta(400)
 	_check(not bool(m400["found"]), "meta(400) NOT found — the 400-is-an-asteroid trap is caught")
+	var m3: Dictionary = bp.meta(Mock.EMB)
+	_check(not bool(m3["found"]), "meta(3) NOT found — EMB is not a selectable body")
 	var mnone: Dictionary = bp.meta(999999)
 	_check(not bool(mnone["found"]), "meta(999999) not found")
 
-	# Catalog: 12 planetary bodies (no spacecraft, no asteroids), id-sorted.
+	# Catalog: 11 planetary bodies (no spacecraft, no asteroids, no EMB —
+	# the Earth–Moon barycenter is a reference point, not a body), id-sorted.
 	var bids = bp.catalog_ids()
-	_check(bids.size() == 12, "backend catalog has 12 bodies (default_planetary)")
+	_check(bids.size() == 11, "backend catalog has 11 bodies (default_planetary)")
 	var sorted := true
 	var prev := -999999999
 	for id in bids:
@@ -193,10 +199,11 @@ func _test_backend_provider() -> void:
 			sorted = false
 		prev = v
 	_check(sorted, "catalog_ids() is id-sorted")
-	_check(bids.has(Mock.MOON) and not bids.has(Mock.VOYAGER1) and not bids.has(400),
-		"catalog: Moon in, Voyager 1 and 400 out")
+	_check(bids.has(Mock.MOON) and not bids.has(Mock.VOYAGER1) and not bids.has(400)
+		and not bids.has(Mock.EMB),
+		"catalog: Moon in, Voyager 1, 400 and EMB out")
 	var bview = bp.catalog_view()
-	_check(bview.size() == 12, "catalog_view() has one entry per catalog body")
+	_check(bview.size() == 11, "catalog_view() has one entry per catalog body")
 
 	# Cached window (disk cache, D35): Earth 2000-01-01..08 @1d is on disk —
 	# state_at/snapshot serve offline from it.
@@ -278,9 +285,10 @@ func _test_scene_panel() -> void:
 	_check(sys.backend_provider() == null, "no implicit backend session (D64: mock-first)")
 	_check(sys.get("_provider") != null, "scene provider injected (mock by default)")
 
-	# Catalog browser source: the scene's provider view (13 mock bodies).
+	# Catalog browser source: the scene's provider view (12 mock bodies,
+	# EMB excluded).
 	var entries = sys.catalog_entries()
-	_check(entries.size() == 13, "catalog_entries() == provider catalog (13)")
+	_check(entries.size() == 12, "catalog_entries() == provider catalog (12)")
 	var e0: Dictionary = entries[0]
 	_check(int(e0["id"]) == Mock.SUN, "browser starts at the Sun")
 
@@ -320,7 +328,7 @@ func _test_scene_panel() -> void:
 	_check(list.item_count == 1 and int(list.get_item_metadata(0)) == Mock.EARTH, "search '399' matches Earth by id")
 	search.text = ""
 	ui.call("_on_search_changed", "")
-	_check(list.item_count == 13, "empty search restores the full catalog")
+	_check(list.item_count == 12, "empty search restores the full catalog")
 
 	# Selection focuses the camera on the clicked body.
 	var earth_idx := -1
@@ -371,8 +379,8 @@ func _test_scene_panel() -> void:
 	# Public M8 API surface.
 	_check(sys.sim_jd() == Mock.J2000, "sim_jd() == J2000 (paused clock default)")
 	var body_ids = sys.body_ids()
-	_check(body_ids.size() == 14 and body_ids[body_ids.size() - 1] == 1234567,
-		"body_ids(): 13 catalog + 1 external, sorted")
+	_check(body_ids.size() == 13 and body_ids[body_ids.size() - 1] == 1234567,
+		"body_ids(): 12 catalog + 1 external, sorted")
 	_check(sys.has_body(Mock.MOON) and not sys.has_body(400), "has_body() tracks rendered ids")
 	_check(sys.layer_of_body(400) == "", "layer_of_body(unknown) == ''")
 

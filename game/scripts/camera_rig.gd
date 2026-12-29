@@ -10,9 +10,13 @@ class_name CameraRig
 ##     it tracks bodies that move with the sim clock. Switching bodies with
 ##     `animated` runs a smoothstep focus *transition* (TRANSITION_SECS) from
 ##     the current viewpoint; the spring takes over when it lands.
-##   - FreeCamera ("FreeCamera"): Godot-style free look — mouse yaw/pitch
-##     under MOUSE_MODE_CAPTURED + polled WASD movement (Shift = ×10 speed).
-##     ESC hands control back to follow mode (release hatch for the capture).
+##   - FreeCamera ("FreeCamera"): first-person free look built on the SCENE's
+##     ecliptic frame — the solar system's plane is the scene X–Y plane
+##     (z = out-of-plane), so "floor" = ecliptic, "up" = scene +Z (NOT Godot's
+##     +Y, which lies IN the ecliptic here — the old +Y rig is the tilt the
+##     users reported). Mouse yaw spins about the ecliptic normal, pitch tilts
+##     toward it, and WASD movement is floor-projected (horizontal only), the
+##     standard FPS convention. ESC hands control back to follow mode.
 ##
 ## Scene coupling (one-way, both directions):
 ##   - rig → scene: `camera_moved(pos)` fires whenever the active camera's
@@ -24,10 +28,10 @@ class_name CameraRig
 ##     ephemeris/time. The harness binds a fake provider.
 ##
 ## Probes behind the numbers (game/probes history, PLAN.md §2 W3):
-##   - `Basis.from_euler(Vector3(pitch, yaw, 0))` (default order 2 = intrinsic
-##     YXZ) is the FPS convention here: yaw +90° points forward (-Z) at -X,
-##     pitch +90° at +Y — hence mouse look is `yaw -= dx`, `pitch -= dy`
-##     (screen y grows downward).
+##   - The scene's ecliptic IS the scene X–Y plane (mock orbits live in it;
+##     z = out-of-plane), while Godot's up convention is +Y — a direction IN
+##     that plane. Using Vector3.UP for camera aim/orientation tilts every
+##     view; all camera orientation here uses ECLIPTIC_UP (scene +Z) instead.
 ##   - `Node3D.look_at` FAILS when position == target or the direction is
 ##     parallel to up — every aim is guarded (_aim_at_body).
 ##   - `Input.mouse_mode` is a no-op under the headless dummy display server
@@ -54,17 +58,30 @@ const TRANSITION_SECS := 0.8
 
 ## Free camera: base speed 60 u/s (Shift ×10 → 600 u/s crosses an AU in ~10 s),
 ## mouse look 0.0025 rad/px, pitch clamped to ±89° (look_at-style gimbal guard).
+## Movement is floor-projected: WASD glides along the ecliptic plane only.
 const FREE_MOVE_SPEED := 60.0
 const FREE_SHIFT_MULT := 10.0
 const MOUSE_LOOK_SENSITIVITY := 0.0025
 const MAX_PITCH := deg_to_rad(89.0)
 
+## The ecliptic frame: the scene's orbital plane IS the scene X–Y plane, so
+## the "floor" normal is scene +Z — while Godot's up convention (+Y) is a
+## direction IN that plane. Every camera orientation therefore uses
+## ECLIPTIC_UP as its up reference, never Vector3.UP.
+const ECLIPTIC_UP := Vector3(0.0, 0.0, 1.0)
+
+## Follow cameras hold a CONSTANT elevation above the ecliptic floor (the
+## "same viewing angle" the users asked for): every follow session's view
+## direction is snapped to this elevation, azimuth preserved.
+const FOLLOW_ELEVATION_DEG := 20.0
+
 ## View direction used when the camera sits exactly on the body (focus snap
-## before any zoom): a slightly-elevated +Z view echoing the scene's opening
-## framing (0, 600, 1290). Pre-normalized literal — `.normalized()` is NOT a
-## constant expression in this build (parse error, probe-verified), so the
-## components are (0.35, 0.25, 1.0)/|(0.35, 0.25, 1.0)| baked in.
-const DEFAULT_VIEW_DIR := Vector3(0.3215206, 0.2296576, 0.9186304)
+## before any zoom): a flat ecliptic azimuth echoing the scene's opening
+## framing, snapped up to FOLLOW_ELEVATION_DEG. Pre-normalized literal —
+## `.normalized()` is NOT a constant expression in this build (parse error,
+## probe-verified): (0.35, 0.25, 0)/|(0.35, 0.25, 0)| = (0.8137, 0.5813, 0)
+## rotated up by 20°: (cos20°·0.8137, cos20°·0.5813, sin20°).
+const DEFAULT_VIEW_DIR := Vector3(0.7656, 0.5463, 0.3420)
 
 ## Fired whenever the active camera's position changes (suppressed while the
 ## camera is parked). SolarSystem3D connects this to its re-anchor step.
@@ -130,12 +147,15 @@ func set_mode(new_mode: String) -> void:
 	_transition_active = false # a half-finished transition dies with the switch
 	if mode == MODE_FREE:
 		# Continuity: the free camera inherits the previous camera's spot and
-		# orientation, so the view does not jump when modes flip.
-		var e := previous.basis.get_euler() # YXZ decomposition (matches from_euler)
-		_yaw = e.y
-		_pitch = clampf(e.x, -MAX_PITCH, MAX_PITCH)
+		# orientation, so the view does not jump when modes flip. The old
+		# +Y-based get_euler decomposition tilted the view (Godot's up is IN
+		# the ecliptic here); instead extract the forward axis and re-express
+		# it as ecliptic yaw (about the +Z normal) + pitch (toward +Z).
+		var fwd: Vector3 = previous.basis * Vector3(0.0, 0.0, -1.0)
+		_yaw = atan2(fwd.y, fwd.x)
+		_pitch = clampf(asin(clampf(fwd.z, -1.0, 1.0)), -MAX_PITCH, MAX_PITCH)
 		_free_camera.position = previous.position
-		_free_camera.basis = Basis.from_euler(Vector3(_pitch, _yaw, 0.0))
+		_free_camera.basis = _free_basis()
 		_free_camera.current = true
 		_camera.current = false
 		Input.mouse_mode = Input.MOUSE_MODE_CAPTURED # no-op headless (probe-verified)
@@ -157,28 +177,43 @@ func set_mode(new_mode: String) -> void:
 
 ## Point the camera at body `id` (guarded: look_at fails on position == target
 ## or a direction parallel to up — both happen at distance 0 / straight above).
+## "Up" is the ECLIPTIC normal (scene +Z), never Godot's +Y: with +Y as up the
+## camera basis tilts against the orbital plane (the reported tilt bug).
 func _aim_at_body(id: int) -> void:
 	var body := body_position(id)
 	var dir := body - active_camera().position
 	if dir.length() < 1e-3:
 		return # camera rides the body: keep the current orientation
-	if absf(dir.normalized().dot(Vector3.UP)) > 0.999:
-		return # parallel to up: look_at would spin around the local Z axis
-	active_camera().look_at(body)
+	if absf(dir.normalized().dot(ECLIPTIC_UP)) > 0.999:
+		return # parallel to the ecliptic normal: look_at would spin arbitrarily
+	active_camera().look_at(body, ECLIPTIC_UP)
 
 ## View direction body → camera for a new follow session: approach from
-## wherever the camera currently is; fall back to DEFAULT_VIEW_DIR when the
-## camera sits on the body (degenerate difference).
+## wherever the camera currently is, but ALWAYS snapped to the constant
+## FOLLOW_ELEVATION_DEG above the ecliptic floor (azimuth preserved) — every
+## follow session views bodies at the same angle. Falls back to
+## DEFAULT_VIEW_DIR (already elevation-snapped) on a degenerate difference.
 func _view_direction_from(from: Vector3, to: Vector3) -> Vector3:
 	var d := from - to
 	if d.length() < 1e-3 or not is_finite(d.x) or not is_finite(d.y) or not is_finite(d.z):
 		return DEFAULT_VIEW_DIR
-	return d.normalized()
+	return _snap_to_follow_elevation(d.normalized())
+
+## Re-elevate a unit direction to FOLLOW_ELEVATION_DEG over the ecliptic
+## (X–Y) plane, keeping its azimuth about the +Z normal. A direction straight
+## along the normal has no azimuth; atan2(0, 0) = 0 pins it to +X (guarded,
+## never NaN).
+func _snap_to_follow_elevation(dir: Vector3) -> Vector3:
+	var az := atan2(dir.y, dir.x)
+	var el := deg_to_rad(FOLLOW_ELEVATION_DEG)
+	return Vector3(cos(el) * cos(az), cos(el) * sin(az), sin(el))
 
 ## Follow `id` at `distance` units. `animated` runs the smoothstep transition
 ## (only meaningful with distance > 0 — a snap to distance 0 *is* the focus
 ## landing). Distance is clamped to [0, MAX_FOLLOW_DISTANCE]; 0 means the
-## camera rides the body (the m5 focus invariant: camera exactly on the body).
+## camera rides the body (kept for the slider's lower edge and the harnesses —
+## scene focus_body() lands at a size-appropriate distance instead). The view
+## direction is elevation-snapped to FOLLOW_ELEVATION_DEG over the ecliptic.
 func follow_body(id: int, distance: float, animated: bool) -> void:
 	# Focusing is a follow-mode operation: if free-roam has the viewport, hand
 	# it back to the follow camera first (which resumes from its spot).
@@ -256,20 +291,46 @@ func step_transition(dt: float) -> void:
 
 ## --- free camera -------------------------------------------------------------------
 
-## Mouse-look delta in pixels (screen y grows downward; yaw +90° points the
-## forward axis at -X — probe-verified — so both deltas subtract).
+## Mouse-look delta in pixels (screen y grows downward; yaw positive spins the
+## forward axis counter-clockwise about the ecliptic normal — dragging right
+## (screen +x) therefore DEcreases yaw, same sign convention as the old rig).
 func apply_look(dx: float, dy: float) -> void:
 	_yaw -= dx * MOUSE_LOOK_SENSITIVITY
 	_pitch = clampf(_pitch - dy * MOUSE_LOOK_SENSITIVITY, -MAX_PITCH, MAX_PITCH)
-	_free_camera.basis = Basis.from_euler(Vector3(_pitch, _yaw, 0.0))
+	_free_camera.basis = _free_basis()
+
+## The free camera's basis in the ecliptic frame: yaw about scene +Z, pitch
+## toward scene +Z. Hand-derived orthonormal right-handed basis (the camera
+## looks along local -Z, up along +Y, right along +X):
+##   fwd   = (cos p·cos y, cos p·sin y, sin p)
+##   up    = (-sin p·cos y, -sin p·sin y, cos p)
+##   right = fwd × up = (sin y, -cos y, 0)   (always in the ecliptic plane)
+##   basis = Basis(right, up, -fwd)          (det +1; Godot camera looks -Z)
+func _free_basis() -> Basis:
+	var cy := cos(_yaw)
+	var sy := sin(_yaw)
+	var cp := cos(_pitch)
+	var sp := sin(_pitch)
+	var fwd := Vector3(cp * cy, cp * sy, sp)
+	var up := Vector3(-sp * cy, -sp * sy, cp)
+	var right := Vector3(sy, -cy, 0.0)
+	return Basis(right, up, -fwd)
 
 ## One free-camera movement tick: `input` is a local-space vector (±1 axes:
-## W/S = ∓Z, A/D = ∓X), rotated into world space by the camera basis.
+## W/S = ∓Z, A/D = ∓X), rotated into world space by the camera basis — then
+## FLOOR-PROJECTED: only the ecliptic-plane (X–Y) component moves the camera,
+## the standard first-person "walk on the ground plane" behaviour. Looking
+## straight down the ecliptic normal therefore walks nowhere (horizontal
+## component ~0), by design.
 func move_free(input: Vector3, dt: float) -> void:
 	if input == Vector3.ZERO:
 		return
 	var speed := FREE_MOVE_SPEED * (FREE_SHIFT_MULT if Input.is_key_pressed(KEY_SHIFT) else 1.0)
-	_free_camera.position += (_free_camera.basis * input) * speed * dt
+	var world := _free_camera.basis * input
+	var delta := Vector3(world.x, world.y, 0.0) # floor = ecliptic X–Y plane
+	if delta == Vector3.ZERO:
+		return # straight-up/down look: no horizontal component to walk
+	_free_camera.position += delta * speed * dt
 	_announce()
 
 func _unhandled_input(event: InputEvent) -> void:
