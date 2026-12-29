@@ -36,7 +36,8 @@ solvis/
 │   ├── scenes/        SolarSystem3D.tscn, CameraRig.tscn
 │   ├── scripts/       app code only (D59)
 │   ├── tests/         m5/m6/m7/m8/m9_check.gd + render_smoke.gd (the gates)
-│   ├── probes/        bg_probe.gd, light_probe.gd (kept diagnostics)
+│   ├── probes/        bg_probe.gd, light_probe.gd, anchor_probe.gd,
+│   │                  panel_layout_probe.gd (kept diagnostics)
 │   ├── assets/        textures/ (SVS set pending — M10)
 │   └── shaders/       empty until M10
 ├── scripts/           check.sh — all verification gates in one command (§6)
@@ -115,6 +116,27 @@ here before writing GDScript against "what the docs say".
   user-lock switch.
 - `Label3D.billboard` / `BaseMaterial3D.billboard_mode` are **int enums**
   (0=Disabled, 1=Enabled, 2=Y-Billboard) with **no named constants**.
+- **Anchors under a `CanvasLayer` resolve against the viewport** — a `Control`
+  whose parent is a `CanvasLayer` has `get_parent_control()` == null and
+  `get_parent_area_size()` == viewport size, so anchor 1.0 = the viewport edge
+  and anchored rects **re-resolve on every resize** (probe-verified:
+  `probes/anchor_probe.gd`). Anchor the HUD panels to corners instead of
+  one-shot `position` assignments, which freeze at startup coordinates and
+  drift when the window is resized (D78). `_process` **does** fire on
+  `CanvasLayer` nodes (probe-verified).
+- **Bottom-anchored containers grow DOWNWARD** — a `Container` with
+  `anchor_top = anchor_bottom = 1.0` pins its **top** edge at
+  `viewport_height + offset_top`; when the content exceeds
+  `offset_bottom − offset_top` the control's height becomes the content height
+  and the overflow falls off the **bottom** of the screen (probe `anchor_probe.gd`
+  [2c]). To keep the bottom edge pinned while content grows (e.g. an autowrapping
+  status label), lift the top edge in code: `offset_top = -get_minimum_size().y`
+  — the re-pin pattern in `ui_object_panel.gd::_process` (D78), with rect-based
+  hysteresis so the settled state doesn't oscillate.
+- **`Label.custom_maximum_size` y = 0 clamps the height to ZERO** — 0 is a real
+  limit, not "unbounded"; use `-1` for unbounded (`Vector2(280.0, -1.0)` +
+  `autowrap_mode = TextServer.AUTOWRAP_WORD_SMART` wraps a label inside a capped
+  width and grows it to fit — the HUD overflow guard, probe-verified, D78).
 
 ### 3D & rendering deviations
 
@@ -145,6 +167,11 @@ here before writing GDScript against "what the docs say".
 - This build has **no `OS.get_ticks_msec()`** — use `Time.get_ticks_msec()`.
 - `Engine.get_frames_drawn()` stays **0** headless (no rendering) — wall-clock
   timeouts are required, not frame counts.
+- **Viewport-size setter is inert until the tree is up** — in `--script`
+  SceneTree probes/harnesses, `root.size = Vector2(...)` only takes effect
+  after `add_child` + `await process_frame`; setting it before leaves layout
+  measured against the 64×64 headless default (probe `anchor_probe.gd` /
+  `panel_layout_probe.gd` order around this).
 
 ## 5. Hard constraints (never violate)
 
@@ -270,3 +297,5 @@ The standing gate set every milestone in PLAN.md §8 was closed with:
    clippy clean; wasm check clean when core changed.
 5. Record the outcome: PLAN.md §8 milestone state + §10 changelog line; new
    decisions → PLAN.md §2 table; new engine quirks → §4 here.
+6. **Commit** the finished change — house-style message (imperative subject,
+   `D`-number reference, paragraphed body); don't push unless explicitly asked.

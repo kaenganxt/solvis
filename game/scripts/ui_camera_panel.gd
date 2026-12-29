@@ -43,9 +43,18 @@ func _ready() -> void:
 		print("UiCameraPanel: no rig attached — panel not built")
 		return
 	_build()
-	# Anchor bottom-left (the time panel owns the top-left corner; viewport
-	# height is known only once the tree is up).
-	_root.position = Vector2(16.0, get_viewport().size.y - 150.0)
+	# Pin to the viewport's BOTTOM-LEFT corner (the time panel owns the top-left).
+	# anchor_top/bottom = 1 anchors both edges to the viewport bottom: offset_bottom
+	# 0 puts the bottom edge flush with it, and offset_top -150 lifts the top edge
+	# to viewport_height - 150 (the panel's height). anchor_left/right stay 0, so
+	# the width remains content-driven. Because these are anchors — not a one-shot
+	# `position` computed from the startup viewport height — the panel re-resolves
+	# to the corner on every resize (probe-verified: probes/anchor_probe.gd).
+	_root.anchor_top = 1.0
+	_root.anchor_bottom = 1.0
+	_root.offset_left = 16.0
+	_root.offset_top = -150.0
+	_root.offset_bottom = 0.0
 	_sync_from_rig()
 	rig.mode_changed.connect(_on_mode_changed)
 	rig.follow_changed.connect(_on_follow_changed)

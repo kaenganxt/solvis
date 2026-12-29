@@ -43,6 +43,10 @@ class_name UiObjectPanel
 ## Set by the owner (SolarSystem3D) BEFORE add_child — _ready() builds against it.
 var scene # untyped: dynamic dispatch (SolarSystem3D instance)
 
+## Default anchored-rect height of the panel (the original layout's 380px).
+## Long wrapped status content lifts the top edge past this — see _process().
+const PANEL_MIN_HEIGHT := 380.0
+
 var _root: VBoxContainer
 var _planets_check: CheckBox
 var _moons_check: CheckBox
@@ -64,9 +68,23 @@ func _ready() -> void:
 		print("UiObjectPanel: no scene attached — panel not built")
 		return
 	_build()
-	# Anchor bottom-right (the time panel owns top-left, the camera panel
-	# bottom-left; viewport size is known only once the tree is up).
-	_root.position = Vector2(get_viewport().size.x - 300.0, get_viewport().size.y - 380.0)
+	# Pin to the viewport's BOTTOM-RIGHT corner (the time panel owns top-left,
+	# the camera panel bottom-left). anchor_left/right = 1 + offset_left -300 put
+	# the left edge at viewport_width - 300; offset_right -16 pins the right edge
+	# 16px in, giving a FIXED ~284px column. anchor_top/bottom = 1 + offset_top
+	# -PANEL_MIN_HEIGHT lift the top edge to viewport_height - 380. Two wins
+	# over the old one-shot `position`: (a) the panel re-resolves to the corner
+	# on resize (probe-verified: probes/anchor_probe.gd), and (b) the fixed
+	# width keeps the status readout from growing past the screen edge — long
+	# warnings autowrap inside the column instead (see StatusLabel below).
+	_root.anchor_left = 1.0
+	_root.anchor_right = 1.0
+	_root.anchor_top = 1.0
+	_root.anchor_bottom = 1.0
+	_root.offset_left = -300.0
+	_root.offset_right = -16.0
+	_root.offset_top = -PANEL_MIN_HEIGHT
+	_root.offset_bottom = 0.0
 	_populate_catalog("")
 	_status_label.text = "Pick layers, browse the catalog, or add a body by Horizons ID."
 	# Fetch outcomes arrive as scene signals (poll-driven, D30 — no worker
@@ -75,6 +93,26 @@ func _ready() -> void:
 	# `source` so a disk-cache serve is distinguishable from a live fetch.
 	scene.mission_finished.connect(_on_mission_finished)
 	scene.fetch_progress.connect(_on_fetch_progress)
+
+## Keep the panel's BOTTOM edge pinned to the viewport bottom even when a long
+## status message wraps to many lines. A bottom-anchored container grows
+## DOWNWARD from its pinned top (probe-verified: probes/anchor_probe.gd [2c]
+## and probes/panel_layout_probe.gd [B] — a 6-line status needs 480px inside a
+## 380px rect, leaving 100px hanging off the screen bottom), so lift the TOP
+## edge instead: offset_top = -content_height re-pins the bottom exactly at
+## viewport_height. Hysteresis both ways: grow only while content exceeds the
+## current rect, snap back to PANEL_MIN_HEIGHT once content fits the default
+## rect again — comparing against the rect (not the size) keeps the settled
+## state stable across frames.
+func _process(_delta: float) -> void:
+	if _root == null:
+		return # _ready() bailed out (no scene attached) — nothing to re-pin.
+	var content_h := _root.get_minimum_size().y
+	var rect_h := _root.offset_bottom - _root.offset_top
+	if content_h > rect_h:
+		_root.offset_top = -content_h
+	elif rect_h > PANEL_MIN_HEIGHT and content_h <= PANEL_MIN_HEIGHT:
+		_root.offset_top = -PANEL_MIN_HEIGHT
 
 func _build() -> void:
 	_root = VBoxContainer.new()
@@ -127,6 +165,12 @@ func _build() -> void:
 	_catalog_info = Label.new()
 	_catalog_info.name = "CatalogInfo"
 	_catalog_info.text = "Click an entry to focus the camera on it."
+	# Same overflow guard as StatusLabel: this label's text is ~307px wide, which
+	# (as a bare Label with no width bound) stretched the whole bottom-right
+	# column past the viewport edge. Autowrap + a 280px maximum width keep it
+	# inside the ~285px panel (probe-verified: probes/panel_layout_probe.gd).
+	_catalog_info.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+	_catalog_info.custom_maximum_size = Vector2(280.0, -1.0)
 	_root.add_child(_catalog_info)
 
 	# --- add by ID -----------------------------------------------------------
@@ -192,6 +236,16 @@ func _build() -> void:
 
 	_status_label = Label.new()
 	_status_label.name = "StatusLabel"
+	# Long warnings/errors (e.g. "Live update failed for ID … — the body still
+	# uses its cached window.") used to run past the RIGHT screen edge: a bare
+	# Label has no width bound, so its text stretched the bottom-right column
+	# beyond the viewport and got clipped. Autowrap + a custom maximum width keep
+	# the message inside the panel (probe-verified: probes/anchor_probe.gd) — it
+	# wraps to as many lines as it needs within ~280px (the column is ~284px)
+	# instead of overflowing. The -1 height means "unbounded": the label grows
+	# downward to fit the wrapped lines.
+	_status_label.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+	_status_label.custom_maximum_size = Vector2(280.0, -1.0)
 	_root.add_child(_status_label)
 
 # --- layer toggles -------------------------------------------------------------

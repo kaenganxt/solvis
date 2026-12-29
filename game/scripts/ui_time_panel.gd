@@ -57,10 +57,16 @@ func _build() -> void:
 
 	_root = VBoxContainer.new()
 	_root.name = "TimeControls"
-	# Control.position is a Vector2 (docs-verified); a little margin from the
-	# screen edge reads better than flush-corner.
-	_root.position = Vector2(16.0, 16.0)
 	add_child(_root)
+	# Pin to the viewport's TOP-LEFT corner. The default anchors (0,0,0,0) make
+	# the offsets relative to the viewport's top-left, so the 16px margin is
+	# preserved on resize: an anchored Control re-resolves its rect whenever the
+	# viewport changes (probe-verified — probes/anchor_probe.gd: for a Control
+	# parented to a CanvasLayer the parent area IS the viewport). A one-shot
+	# `position` would instead freeze the panel at its startup coordinates and
+	# let it drift when the window is resized.
+	_root.offset_left = 16.0
+	_root.offset_top = 16.0
 
 	# 1. Sim-time readout.
 	_date_label = Label.new()
