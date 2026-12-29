@@ -10,13 +10,14 @@ class_name CameraRig
 ##     it tracks bodies that move with the sim clock. Switching bodies with
 ##     `animated` runs a smoothstep focus *transition* (TRANSITION_SECS) from
 ##     the current viewpoint; the spring takes over when it lands.
-##   - FreeCamera ("FreeCamera"): first-person free look built on the SCENE's
-##     ecliptic frame — the solar system's plane is the scene X–Y plane
-##     (z = out-of-plane), so "floor" = ecliptic, "up" = scene +Z (NOT Godot's
-##     +Y, which lies IN the ecliptic here — the old +Y rig is the tilt the
-##     users reported). Mouse yaw spins about the ecliptic normal, pitch tilts
-##     toward it, and WASD movement is floor-projected (horizontal only), the
-##     standard FPS convention. ESC hands control back to follow mode.
+##   - FreeCamera ("FreeCamera"): first-person FLIGHT camera built on the
+##     SCENE's ecliptic frame — the solar system's plane is the scene X–Y
+##     plane (z = out-of-plane), so "up" = scene +Z (NOT Godot's +Y, which
+##     lies IN the ecliptic here — the old +Y rig is the tilt the users
+##     reported). Mouse yaw spins about the ecliptic normal, pitch tilts
+##     toward it, and WASD flies along the view direction in full 3D —
+##     pitched up, W climbs out of the ecliptic (flight camera, not a
+##     floor-walk). ESC hands control back to follow mode.
 ##
 ## Scene coupling (one-way, both directions):
 ##   - rig → scene: `camera_moved(pos)` fires whenever the active camera's
@@ -58,7 +59,8 @@ const TRANSITION_SECS := 0.8
 
 ## Free camera: base speed 60 u/s (Shift ×10 → 600 u/s crosses an AU in ~10 s),
 ## mouse look 0.0025 rad/px, pitch clamped to ±89° (look_at-style gimbal guard).
-## Movement is floor-projected: WASD glides along the ecliptic plane only.
+## Movement is full 3D flight: WASD follows the view direction, pitched up or
+## down — no floor projection (D72).
 const FREE_MOVE_SPEED := 60.0
 const FREE_SHIFT_MULT := 10.0
 const MOUSE_LOOK_SENSITIVITY := 0.0025
@@ -73,15 +75,15 @@ const ECLIPTIC_UP := Vector3(0.0, 0.0, 1.0)
 ## Follow cameras hold a CONSTANT elevation above the ecliptic floor (the
 ## "same viewing angle" the users asked for): every follow session's view
 ## direction is snapped to this elevation, azimuth preserved.
-const FOLLOW_ELEVATION_DEG := 20.0
+const FOLLOW_ELEVATION_DEG := 35.0
 
 ## View direction used when the camera sits exactly on the body (focus snap
 ## before any zoom): a flat ecliptic azimuth echoing the scene's opening
 ## framing, snapped up to FOLLOW_ELEVATION_DEG. Pre-normalized literal —
 ## `.normalized()` is NOT a constant expression in this build (parse error,
 ## probe-verified): (0.35, 0.25, 0)/|(0.35, 0.25, 0)| = (0.8137, 0.5813, 0)
-## rotated up by 20°: (cos20°·0.8137, cos20°·0.5813, sin20°).
-const DEFAULT_VIEW_DIR := Vector3(0.7656, 0.5463, 0.3420)
+## rotated up by 35°: (cos35°·0.8137, cos35°·0.5813, sin35°).
+const DEFAULT_VIEW_DIR := Vector3(0.6666, 0.4762, 0.5736)
 
 ## Fired whenever the active camera's position changes (suppressed while the
 ## camera is parked). SolarSystem3D connects this to its re-anchor step.
@@ -317,19 +319,15 @@ func _free_basis() -> Basis:
 	return Basis(right, up, -fwd)
 
 ## One free-camera movement tick: `input` is a local-space vector (±1 axes:
-## W/S = ∓Z, A/D = ∓X), rotated into world space by the camera basis — then
-## FLOOR-PROJECTED: only the ecliptic-plane (X–Y) component moves the camera,
-## the standard first-person "walk on the ground plane" behaviour. Looking
-## straight down the ecliptic normal therefore walks nowhere (horizontal
-## component ~0), by design.
+## W/S = ∓Z, A/D = ∓X), rotated into world space by the camera basis —
+## FULL 3D flight: the camera moves along the view direction in all three
+## axes, so a pitched-up W climbs out of the ecliptic plane (flight camera,
+## not a floor-walk — supersedes D68's floor projection).
 func move_free(input: Vector3, dt: float) -> void:
 	if input == Vector3.ZERO:
 		return
 	var speed := FREE_MOVE_SPEED * (FREE_SHIFT_MULT if Input.is_key_pressed(KEY_SHIFT) else 1.0)
-	var world := _free_camera.basis * input
-	var delta := Vector3(world.x, world.y, 0.0) # floor = ecliptic X–Y plane
-	if delta == Vector3.ZERO:
-		return # straight-up/down look: no horizontal component to walk
+	var delta := _free_camera.basis * input # world-space flight direction
 	_free_camera.position += delta * speed * dt
 	_announce()
 

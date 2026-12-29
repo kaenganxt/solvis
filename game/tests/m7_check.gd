@@ -18,7 +18,8 @@ extends SceneTree
 ##   (d) Free camera (ecliptic frame): mode switch flips `current` with
 ##       position/orientation continuity (forward axis re-expressed as ecliptic
 ##       yaw about +Z + pitch toward +Z — Godot's +Y up lies IN the plane);
-##       move_free is floor-projected (ecliptic-plane movement only);
+##       move_free is full 3D FLIGHT movement (pitched up, W climbs out of
+##       the ecliptic — D72 superseded D68's floor projection);
 ##       apply_look rotates yaw/pitch (pitch clamped at ±89°); ESC hands
 ##       control back. (Mouse-look gating is capture-only; headless mouse_mode
 ##       is a no-op — probe-verified — so capture state is printed, not asserted.)
@@ -164,7 +165,7 @@ func _test_spring(rig, fake) -> void:
 	# elevation to FOLLOW_ELEVATION_DEG over the ecliptic (scene X–Y) plane,
 	# keeping the azimuth of the approach — the constant viewing angle the
 	# users asked for. Parked at (500, 300, 400), Earth at (100, 0, 0):
-	# azimuth atan2(300, 400), elevation 20°.
+	# azimuth atan2(300, 400), elevation FOLLOW_ELEVATION_DEG (35°).
 	rig.follow_body(Mock.EARTH, 100.0, false)
 	var body: Vector3 = fake.pos(Mock.EARTH)
 	var cam: Vector3 = rig.get("_camera").position
@@ -254,7 +255,7 @@ func _test_transition(rig, fake) -> void:
 # --- (d) free camera -----------------------------------------------------------------
 
 func _test_free_camera(rig) -> void:
-	print("--- (d) free camera (ecliptic frame: modes, floor-walk, mouse look, ESC) ---")
+	print("--- (d) free camera (ecliptic frame: modes, flight movement, mouse look, ESC) ---")
 	rig.snap_camera_to(Vector3(0.0, 0.0, 800.0))
 	var follow_cam = rig.get("_camera")
 	# Deterministic start: park the follow camera LEVEL over the ecliptic
@@ -279,18 +280,6 @@ func _test_free_camera(rig) -> void:
 	_check(fwd0.distance_to(Vector3(1.0, 0.0, 0.0)) < 1e-5,
 		"free camera keeps the inherited forward axis (%s)" % str(fwd0))
 
-	# Movement is FLOOR-PROJECTED: one second of W (local -Z) at base speed
-	# 60 u/s walks 60 units along the ecliptic plane — zero out-of-plane
-	# component, the first-person "walk on the floor" behaviour (headless
-	# Shift is not pressed, so the speed is the deterministic base).
-	var before: Vector3 = free_cam.position
-	rig.move_free(Vector3(0.0, 0.0, -1.0), 1.0)
-	var moved: Vector3 = free_cam.position - before
-	_check(moved.z == 0.0,
-		"move_free walks on the ecliptic floor only (z delta %s)" % str(moved.z))
-	_check(absf(moved.length() - float(rig.FREE_MOVE_SPEED)) < 1e-3,
-		"move_free(W, 1 s) walks the base speed along the floor (%s u)" % str(moved.length()))
-
 	# Mouse look: dragging right (screen +x) DEcreases yaw, swinging the
 	# forward axis toward -Y — the ecliptic "right" of a +X view.
 	var yaw0: float = float(rig.get("_yaw"))
@@ -300,6 +289,19 @@ func _test_free_camera(rig) -> void:
 		"apply_look right-turns the ecliptic yaw (%.4f rad)" % float(rig.get("_yaw")))
 	_check(fwd.y < -0.2 and absf(fwd.z) < 1e-5,
 		"right-turn swings the forward axis toward -Y, level (y %.3f z %.3f)" % [fwd.y, fwd.z])
+
+	# FLIGHT movement: pitch up 0.25 rad, then one second of W (local -Z)
+	# flies along the view direction in FULL 3D — the camera CLIMBS out of
+	# the ecliptic plane (z delta > 0) at the base speed (headless Shift is
+	# not pressed, so the speed is the deterministic base).
+	rig.apply_look(0.0, -100.0) # pitch += 0.25 rad toward the ecliptic normal
+	var before: Vector3 = free_cam.position
+	rig.move_free(Vector3(0.0, 0.0, -1.0), 1.0)
+	var moved: Vector3 = free_cam.position - before
+	_check(moved.z > 0.1,
+		"pitched-up W climbs out of the ecliptic (z delta %s)" % str(moved.z))
+	_check(absf(moved.length() - float(rig.FREE_MOVE_SPEED)) < 1e-3,
+		"move_free(W, 1 s) flies the base speed along the view (%s u)" % str(moved.length()))
 
 	# Pitch clamp at +89°: the forward axis tilts toward the ecliptic normal
 	# (scene +Z), never past vertical (look_at-style gimbal guard).
