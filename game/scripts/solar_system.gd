@@ -51,8 +51,15 @@ const BackendProviderPath := "res://scripts/backend_ephemeris_provider.gd"
 const UiObjectPanelScript := preload("res://scripts/ui_object_panel.gd")
 
 ## M8: emitted when a mission-window fetch job settles (panel updates its
-## status readout and focuses the camera on the body when ok).
-signal mission_finished(id: int, ok: bool, message: String)
+## status readout and focuses the camera on the body when ok). M9: `source`
+## carries where a ready window came from ("map" dedupe / "disk" offline
+## cache serve / "fetch" live; "" on failure — D76) so the panel can tell a
+## cache serve from a live one.
+signal mission_finished(id: int, ok: bool, message: String, source: String)
+
+## M9 (D77): emitted whenever the in-flight mission-window job count changes
+## (submit + every drain). The object panel's progress indicator follows it.
+signal fetch_progress(pending: int)
 
 ## M6 time system: the sim clock + its HUD panel are preloaded the same way —
 ## the global-script-class cache is empty until an editor import pass runs, so
@@ -632,26 +639,40 @@ func backend_provider():
 ## Submit a mission-window fetch for `id` (non-blocking, D30): heliocentric
 ## @10 over [t0, t1] JD with STEP_SIZE `step` ("1d"/"1h"/"10m"). The job is
 ## tracked in _pending_fetches and drained in _process(); when it settles,
-## `mission_finished(id, ok, message)` fires and the backend provider's cached
-## window serves state_at() from then on (Rust-side interpolation, D58).
+## `mission_finished(id, ok, message, source)` fires and the backend provider's
+## cached window serves state_at() from then on (Rust-side interpolation, D58).
+## Every in-flight-count change emits `fetch_progress` (M9 progress UI, D77).
 func request_mission_window(id: int, t0: float, t1: float, step: String) -> int:
 	if _backend_provider == null:
 		return 0
 	var n: int = _backend_provider.request_window([id], t0, t1, step)
 	if n > 0:
 		_pending_fetches.append(id)
+		fetch_progress.emit(_pending_fetches.size())
 	return n
+
+## Number of mission-window jobs in flight (M9: the panel's progress
+## indicator reads this; the fetch_progress signal is the change notification).
+func pending_fetch_count() -> int:
+	return _pending_fetches.size()
 
 ## Drain finished fetch jobs every frame (main thread only, D30 — the worker's
 ## Gd<T> is !Send, results cross threads through the shared window map; there
-## are no signals). Idle cost is one null/empty check per frame.
+## are no signals). Idle cost is one null/empty check per frame. M9: the
+## settled-job dict's `source` key rides along into mission_finished, and the
+## in-flight count re-emits fetch_progress after every non-empty drain.
 func _process(_delta: float) -> void:
 	if _backend_provider == null or _pending_fetches.is_empty():
 		return
 	var results: Array = _backend_provider.poll_ready()
+	if results.is_empty():
+		return
 	for r in results:
 		var id: int = int(r["id"])
 		var ok: bool = bool(r["ok"])
 		var msg: String = String(r["message"])
+		# `source` may be absent (faked sessions in harnesses) — "".
+		var src: String = String(r.get("source", ""))
 		_pending_fetches.erase(id) # no-op when the id is not tracked
-		mission_finished.emit(id, ok, msg)
+		mission_finished.emit(id, ok, msg, src)
+	fetch_progress.emit(_pending_fetches.size())

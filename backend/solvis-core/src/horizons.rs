@@ -24,6 +24,8 @@
 //! - `OBJ_DATA` supplies radii / mass / spin for size + tilt rendering.
 //! - Spacecraft keep negative ids (`-31` = Voyager 1).
 
+use std::time::Duration;
+
 use serde::{Deserialize, Serialize};
 
 use crate::catalog::BodyId;
@@ -167,15 +169,90 @@ fn url_encode(s: &str) -> String {
     out
 }
 
+/// Retry/backoff policy for transient Horizons API failures (M9 robustness).
+///
+/// Pure data + pure functions — no `net` feature, WASM-safe by construction
+/// (D4). The retrying [`HorizonsClient::fetch`] loop (behind `net`) consults
+/// it after every failed attempt; the sleeps themselves live in the client.
+///
+/// Etiquette: transport-level failures and HTTP 429/5xx are retried with
+/// exponential backoff; every other non-success status (notably 4xx) is
+/// permanent — retrying a malformed request only burns quota. When the
+/// server sends `Retry-After` in **seconds**, it is honoured but clamped to
+/// [`Self::max_delay`]: the worker is a single serial thread (D30), so a
+/// long server-side cool-down must not wedge it — repeated 429s eventually
+/// exhaust the attempts and surface as [`crate::ephemeris::EphemerisError::HttpStatus`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RetryPolicy {
+    /// Total attempts per request, including the first one.
+    pub max_attempts: u32,
+    /// Wait before the retry following attempt 1 (doubles per attempt).
+    pub base_delay: Duration,
+    /// Upper bound for any single wait — both backoff growth and
+    /// Retry-After values are clamped to this.
+    pub max_delay: Duration,
+}
+
+impl Default for RetryPolicy {
+    fn default() -> Self {
+        Self {
+            max_attempts: 4,
+            base_delay: Duration::from_millis(500),
+            max_delay: Duration::from_secs(8),
+        }
+    }
+}
+
+impl RetryPolicy {
+    /// Exponential backoff after failed attempt `attempt` (1-based):
+    /// `base_delay * 2^(attempt - 1)`, capped at `max_delay`.
+    pub fn delay_for(&self, attempt: u32) -> Duration {
+        let scale = 2u32.saturating_pow(attempt.saturating_sub(1));
+        self.base_delay.saturating_mul(scale).min(self.max_delay)
+    }
+
+    /// How long to wait before retrying a failed attempt, or `None` when
+    /// the failure is permanent (non-retryable status, or attempts
+    /// exhausted). `retry_after_secs` is a parsed `Retry-After` header
+    /// (seconds form only; HTTP-date forms fall back to the backoff).
+    pub fn status_wait(&self, status: u16, attempt: u32, retry_after_secs: Option<u64>) -> Option<Duration> {
+        if attempt >= self.max_attempts {
+            return None;
+        }
+        let retryable = status == 429 || (500..=599).contains(&status);
+        if !retryable {
+            return None;
+        }
+        match retry_after_secs {
+            Some(secs) => Some(Duration::from_secs(secs).min(self.max_delay)),
+            None => Some(self.delay_for(attempt)),
+        }
+    }
+}
+
+/// Parse a `Retry-After` header value (integer seconds only). HTTP-date
+/// forms are not parsed — the caller falls back to exponential backoff.
+pub fn parse_retry_after(value: &str) -> Option<u64> {
+    value.trim().parse::<u64>().ok()
+}
+
 /// A live Horizons HTTP client. Requires the `net` feature (reqwest + tokio).
 #[cfg(feature = "net")]
 pub struct HorizonsClient {
     http: reqwest::Client,
     base_url: String,
+    /// Retry/backoff policy for transient failures (M9, D75).
+    policy: RetryPolicy,
 }
 
 #[cfg(feature = "net")]
 impl HorizonsClient {
+    /// Per-request timeout budget (M9): a hung endpoint must fail into the
+    /// retry ladder, not wedge the single worker thread (D30).
+    pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+    /// Whole-request cap (send + body read), generous for large windows.
+    pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
+
     /// Create a client against the default endpoint.
     pub fn new() -> Result<Self, EphemerisError> {
         Self::with_base_url(DEFAULT_BASE_URL)
@@ -183,25 +260,75 @@ impl HorizonsClient {
 
     /// Create a client against a custom endpoint (useful for tests / mirrors).
     pub fn with_base_url(url: impl Into<String>) -> Result<Self, EphemerisError> {
+        let http = reqwest::Client::builder()
+            .connect_timeout(Self::CONNECT_TIMEOUT)
+            .timeout(Self::REQUEST_TIMEOUT)
+            .build()
+            .map_err(EphemerisError::Request)?;
         Ok(Self {
-            http: reqwest::Client::builder().build().map_err(EphemerisError::Request)?,
+            http,
             base_url: url.into(),
+            policy: RetryPolicy::default(),
         })
     }
 
-    /// Run a request and return the raw response body as text.
+    /// Override the retry/backoff policy (tests, mirrors, tuning).
+    pub fn with_retry_policy(mut self, policy: RetryPolicy) -> Self {
+        self.policy = policy;
+        self
+    }
+
+    /// The policy this client retries with.
+    pub fn retry_policy(&self) -> RetryPolicy {
+        self.policy
+    }
+
+    /// Run a request and return the raw response body as text, retrying
+    /// transient failures per [`Self::retry_policy`] (D75):
+    ///
+    /// - transport errors (connect/timeout/reset) → exponential backoff;
+    /// - HTTP 429/5xx → backoff, honouring `Retry-After` (seconds, clamped
+    ///   to `max_delay`);
+    /// - every other non-success status (4xx included) → permanent,
+    ///   surfaced as [`crate::ephemeris::EphemerisError::HttpStatus`].
     pub async fn fetch(&self, req: &HorizonsRequest) -> Result<String, EphemerisError> {
         let url = format!("{}?{}", self.base_url, req.query());
-        let text = self
-            .http
-            .get(&url)
-            .send()
-            .await
-            .map_err(EphemerisError::Request)?
-            .text()
-            .await
-            .map_err(EphemerisError::Request)?;
-        Ok(text)
+        let mut attempt: u32 = 1;
+        loop {
+            // Transport level: connection failures/timeouts are transient.
+            let resp = match self.http.get(&url).send().await {
+                Ok(resp) => resp,
+                Err(e) => {
+                    if attempt >= self.policy.max_attempts {
+                        return Err(EphemerisError::Request(e));
+                    }
+                    tokio::time::sleep(self.policy.delay_for(attempt)).await;
+                    attempt += 1;
+                    continue;
+                }
+            };
+            // HTTP level: 429/5xx retry (Retry-After honoured, clamped);
+            // anything else non-success is permanent.
+            let status = resp.status();
+            if status.is_success() {
+                return resp.text().await.map_err(EphemerisError::Request);
+            }
+            let wait = self.policy.status_wait(
+                status.as_u16(),
+                attempt,
+                resp.headers()
+                    .get(reqwest::header::RETRY_AFTER)
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(parse_retry_after),
+            );
+            match wait {
+                Some(delay) => {
+                    tokio::time::sleep(delay).await;
+                    attempt += 1;
+                }
+                None => return Err(EphemerisError::HttpStatus(status.as_u16())),
+            }
+        }
     }
 
     /// Run a request and return the `result` field of the JSON envelope.
@@ -312,5 +439,55 @@ mod tests {
     fn extract_result_reports_missing_result() {
         assert!(matches!(extract_result("{\"message\":\"bad id\"}"), Err(crate::ephemeris::EphemerisError::MissingResult)));
         assert!(matches!(extract_result("not json"), Err(crate::ephemeris::EphemerisError::Json(_))));
+    }
+
+    // --- M9 retry policy (pure — no net feature, WASM-safe) ------------------
+
+    #[test]
+    fn retry_backoff_grows_and_caps() {
+        let p = RetryPolicy::default();
+        assert_eq!(p.delay_for(1), Duration::from_millis(500));
+        assert_eq!(p.delay_for(2), Duration::from_secs(1));
+        assert_eq!(p.delay_for(3), Duration::from_secs(2));
+        assert_eq!(p.delay_for(4), Duration::from_secs(4));
+        // Growth is capped (and saturating for absurd attempt counts).
+        assert_eq!(p.delay_for(10), Duration::from_secs(8));
+        assert_eq!(p.delay_for(u32::MAX), Duration::from_secs(8));
+        // Attempt 0 saturates to the base delay (defensive; callers are 1-based).
+        assert_eq!(p.delay_for(0), Duration::from_millis(500));
+    }
+
+    #[test]
+    fn retry_policy_classifies_statuses() {
+        let p = RetryPolicy::default();
+        // 429 and 5xx are retryable while attempts remain.
+        assert_eq!(p.status_wait(429, 1, None), Some(Duration::from_millis(500)));
+        assert_eq!(p.status_wait(503, 2, None), Some(Duration::from_secs(1)));
+        // Attempts exhausted (max_attempts = 4): no more waiting.
+        assert_eq!(p.status_wait(500, 4, None), None);
+        assert_eq!(p.status_wait(429, 4, None), None);
+        // 4xx is permanent — a malformed request must not be retried.
+        assert_eq!(p.status_wait(400, 1, None), None);
+        assert_eq!(p.status_wait(404, 3, None), None);
+        // Success never waits (the caller never asks, but the answer is sane).
+        assert_eq!(p.status_wait(200, 1, None), None);
+    }
+
+    #[test]
+    fn retry_after_honoured_and_clamped() {
+        let p = RetryPolicy::default();
+        // Seconds form: honoured when within the cap.
+        assert_eq!(p.status_wait(429, 1, Some(2)), Some(Duration::from_secs(2)));
+        // Overlong cool-down: clamped to max_delay so the serial worker
+        // (D30) never wedges on a server-side sleep.
+        assert_eq!(p.status_wait(429, 1, Some(300)), Some(Duration::from_secs(8)));
+        // 5xx honours Retry-After too.
+        assert_eq!(p.status_wait(503, 1, Some(1)), Some(Duration::from_secs(1)));
+        // Parser: integer seconds only; HTTP-date forms fall back to backoff.
+        assert_eq!(parse_retry_after(" 30 "), Some(30));
+        assert_eq!(parse_retry_after("0"), Some(0));
+        assert_eq!(parse_retry_after("Wed, 21 Oct 2026 07:28:00 GMT"), None);
+        assert_eq!(parse_retry_after("-1"), None);
+        assert_eq!(parse_retry_after("soon"), None);
     }
 }

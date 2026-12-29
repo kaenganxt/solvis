@@ -44,11 +44,37 @@ pub enum JobEvent {
     /// The window is available — from the shared map, the disk cache, or a
     /// fresh fetch. The worker inserts it into the shared map *before*
     /// emitting this event, so a subsequent `window_snapshot(id)` /
-    /// `state_at(id, jd)` is guaranteed to find it (no window is carried here).
-    Ready { id: i64 },
+    /// `state_at(id, jd)` is guaranteed to find it (no window is carried
+    /// here). `source` records where the window came from (M9, D76): the
+    /// UI surfaces it as `poll_ready()`'s `source` key so a live fetch can
+    /// be told apart from an offline cache serve.
+    Ready { id: i64, source: WindowSource },
     /// The job could not be completed (invalid dates, unknown id, network
     /// error, backend unavailable). `message` is human-readable for GDScript.
     Failed { id: i64, message: String },
+}
+
+/// Where a served ephemeris window came from (M9, D76).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WindowSource {
+    /// Already in the shared in-memory map (dedupe hit — no I/O at all).
+    Map,
+    /// Read from the disk cache — persisted by a previous session, so the
+    /// serve works offline.
+    Disk,
+    /// Freshly fetched from the Horizons API.
+    Fetch,
+}
+
+impl WindowSource {
+    /// The wire form used in `poll_ready()`'s `source` key.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            WindowSource::Map => "map",
+            WindowSource::Disk => "disk",
+            WindowSource::Fetch => "fetch",
+        }
+    }
 }
 
 /// Everything the worker thread needs; built inside the thread so none of it
@@ -147,7 +173,7 @@ fn process_job(
         let map = lock(windows);
         if let Some(w) = map.get(&job.id) {
             if w.contains(job.start_jd) && w.contains(job.stop_jd) {
-                return JobEvent::Ready { id: job.id };
+                return JobEvent::Ready { id: job.id, source: WindowSource::Map };
             }
         }
     }
@@ -179,7 +205,7 @@ fn process_job(
     if let Some(cache) = &ctx.cache {
         if let Some(w) = cache.load(&key) {
             lock(windows).insert(job.id, w.clone());
-            return JobEvent::Ready { id: job.id };
+            return JobEvent::Ready { id: job.id, source: WindowSource::Disk };
         }
     }
 
@@ -200,7 +226,7 @@ fn process_job(
                 let _ = cache.store(&w.key, &w);
             }
             lock(windows).insert(job.id, w.clone());
-            JobEvent::Ready { id: job.id }
+            JobEvent::Ready { id: job.id, source: WindowSource::Fetch }
         }
         Err(e) => JobEvent::Failed { id: job.id, message: format!("Horizons fetch failed: {e}") },
     }

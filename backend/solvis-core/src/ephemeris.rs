@@ -65,6 +65,13 @@ pub enum EphemerisError {
     #[error("horizons request failed: {0}")]
     Request(#[source] reqwest::Error),
 
+    /// The endpoint answered with a non-success HTTP status (M9): either a
+    /// status that must never be retried (4xx — a malformed request), or a
+    /// retryable one (429/5xx) after the retry ladder gave up. Carries the
+    /// bare status code; pure `u16`, so the variant exists in every build.
+    #[error("Horizons endpoint returned HTTP {0}")]
+    HttpStatus(u16),
+
     /// The response could not be interpreted as text.
     #[error("response was not valid UTF-8")]
     NonUtf8(#[source] std::string::FromUtf8Error),

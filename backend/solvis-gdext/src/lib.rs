@@ -295,10 +295,13 @@ impl SolvisBackend {
     }
 
     /// Drain the worker's finished-job queue (main thread only, D30). Each
-    /// event becomes `{id, ok, message}`; `ok=true` means the window is now in
-    /// the shared map (served from the map, the disk cache, or a fresh fetch),
-    /// `ok=false` carries a human-readable `message`. Call this every frame (or
-    /// on a timer) to learn when requested windows are ready.
+    /// event becomes `{id, ok, message, source}`; `ok=true` means the window
+    /// is now in the shared map (served from the map, the disk cache, or a
+    /// fresh fetch), `ok=false` carries a human-readable `message`. `source`
+    /// (M9, D76) says where a ready window came from — `"map"` (dedupe hit),
+    /// `"disk"` (offline cache serve), `"fetch"` (live) — and is `""` on
+    /// failures. Call this every frame (or on a timer) to learn when
+    /// requested windows are ready.
     #[func]
     pub fn poll_ready(&self) -> VarArray {
         let mut out = VarArray::new();
@@ -307,15 +310,17 @@ impl SolvisBackend {
             match event {
                 // The worker already inserted the window into the shared map,
                 // so the cloned `window` here is redundant — report status only.
-                JobEvent::Ready { id, .. } => {
+                JobEvent::Ready { id, source } => {
                     d.set("id", id);
                     d.set("ok", true);
                     d.set("message", "");
+                    d.set("source", source.as_str());
                 }
                 JobEvent::Failed { id, message } => {
                     d.set("id", id);
                     d.set("ok", false);
                     d.set("message", message.as_str());
+                    d.set("source", "");
                 }
             }
             out.push(&d);

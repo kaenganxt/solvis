@@ -187,9 +187,11 @@ func meta(id: int) -> Dictionary:
 func request_window(ids: Array, t0: float, t1: float, step: String) -> int:
 	return _backend.request_window(ids, t0, t1, step)
 
-## Drain finished jobs (main thread only, D30): [{id, ok, message}] — call
-## every frame while a fetch is pending (no signals: the worker's Gd<T> is
-## !Send, so results cross threads only through the shared map).
+## Drain finished jobs (main thread only, D30): [{id, ok, message, source}] —
+## call every frame while a fetch is pending (no signals: the worker's Gd<T>
+## is !Send, so results cross threads only through the shared map). M9 (D76):
+## `source` is "map" (dedupe hit) / "disk" (offline cache serve) / "fetch"
+## (live) on success, "" on failure.
 func poll_ready() -> Array:
 	return _backend.poll_ready()
 

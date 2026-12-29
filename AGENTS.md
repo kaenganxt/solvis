@@ -35,7 +35,7 @@ solvis/
 ├── game/              Godot 4.8 project
 │   ├── scenes/        SolarSystem3D.tscn, CameraRig.tscn
 │   ├── scripts/       app code only (D59)
-│   ├── tests/         m5/m6/m7/m8_check.gd + render_smoke.gd (the gates)
+│   ├── tests/         m5/m6/m7/m8/m9_check.gd + render_smoke.gd (the gates)
 │   ├── probes/        bg_probe.gd, light_probe.gd (kept diagnostics)
 │   ├── assets/        textures/ (SVS set pending — M10)
 │   └── shaders/       empty until M10
@@ -82,6 +82,9 @@ here before writing GDScript against "what the docs say".
   `ediv`/`emod` when Euclidean semantics are needed.
 - **Any method call** (`.normalized()` etc.) is not a constant expression in a
   `const` initializer — bake pre-computed literals.
+- **`String(int)` is not a constructor** — parse error ("No constructor of
+  "String" matches the signature "String(int)""). Use `str(42)` (found in
+  m9_check.gd, 2026-12-29).
 - **Calling an `async` function without `await` silently abandons its tail** —
   it runs to the first `await` and suspends forever (empirically verified:
   `m7_check.gd` called `_test_extremes()` — which awaits `process_frame`
@@ -211,6 +214,7 @@ timeout 60  godot --headless --path game --script res://tests/m5_check.gd  # ren
 timeout 60  godot --headless --path game --script res://tests/m6_check.gd  # time system + UI
 timeout 60  godot --headless --path game --script res://tests/m7_check.gd  # camera rig
 timeout 180 godot --headless --path game --script res://tests/m8_check.gd  # object panel + providers
+timeout 180 godot --headless --path game --script res://tests/m9_check.gd  # robustness: progress UI + source plumbing
 ```
 
 ### Visual gate (real rasterization — Xvfb + Mesa llvmpipe, no GPU needed)

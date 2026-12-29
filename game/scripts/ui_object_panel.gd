@@ -29,7 +29,11 @@ class_name UiObjectPanel
 ##                      frame, D30) and listens for `mission_finished`: on
 ##                      success the camera focuses the new body, whose state
 ##                      then interpolates from the cached window (Rust-side,
-##                      D58 — GDScript never interpolates).
+##                      D58 — GDScript never interpolates). M9 (D76/D77):
+##                      an indeterminate ProgressBar follows `fetch_progress`
+##                      while jobs are in flight; the settle handler marks
+##                      offline disk-cache serves (`source == "disk"`) and
+##                      reports cached-window fallback when a fetch fails.
 ##
 ## Sync discipline (D56): the checkboxes are the source of truth (user click
 ## -> handler -> scene); nothing writes back into them, so no
@@ -53,6 +57,7 @@ var _days_edit: LineEdit
 var _step_button: OptionButton
 var _fetch_button: Button
 var _status_label: Label
+var _progress_bar: ProgressBar # M9 (D77): indeterminate while jobs are in flight
 
 func _ready() -> void:
 	if scene == null:
@@ -65,8 +70,11 @@ func _ready() -> void:
 	_populate_catalog("")
 	_status_label.text = "Pick layers, browse the catalog, or add a body by Horizons ID."
 	# Fetch outcomes arrive as scene signals (poll-driven, D30 — no worker
-	# signals exist: the backend's Gd<T> is !Send).
+	# signals exist: the backend's Gd<T> is !Send). M9: fetch_progress drives
+	# the indeterminate progress bar; mission_finished carries the window's
+	# `source` so a disk-cache serve is distinguishable from a live fetch.
 	scene.mission_finished.connect(_on_mission_finished)
+	scene.fetch_progress.connect(_on_fetch_progress)
 
 func _build() -> void:
 	_root = VBoxContainer.new()
@@ -169,6 +177,18 @@ func _build() -> void:
 	_fetch_button.text = "Fetch"
 	_fetch_button.pressed.connect(_on_fetch_pressed)
 	window_row.add_child(_fetch_button)
+
+	# M9 progress indicator (D77): the worker reports settle/fail only — no
+	# partial progress crosses the thread boundary (D30) — so the bar is
+	# INDETERMINATE (an animated sweep; a determinate fill would be a lie).
+	# Hidden unless mission-window jobs are in flight; the scene's
+	# fetch_progress signal drives visibility. Sits directly under the
+	# mission-window row, above the status readout.
+	_progress_bar = ProgressBar.new()
+	_progress_bar.name = "FetchProgress"
+	_progress_bar.indeterminate = true
+	_progress_bar.visible = false
+	_root.add_child(_progress_bar)
 
 	_status_label = Label.new()
 	_status_label.name = "StatusLabel"
@@ -293,11 +313,37 @@ func _on_fetch_pressed() -> void:
 		return
 	_status_label.text = "Window requested for ID %d: JD %.1f + %.1f d @ %s — waiting for the worker…" % [id, t0, days, step]
 
-func _on_mission_finished(id: int, ok: bool, message: String) -> void:
+## M9 (D77): the scene announces every change to the in-flight job count;
+## the indeterminate bar shows while jobs are pending and hides when the
+## queue drains. The status line names the count while anything is flying.
+func _on_fetch_progress(pending: int) -> void:
+	_progress_bar.visible = pending > 0
+	if pending > 0:
+		_status_label.text = "%d mission-window fetch(es) in flight — waiting for the worker…" % pending
+
+func _on_mission_finished(id: int, ok: bool, message: String, source: String) -> void:
 	if ok:
 		# The window is cached in the backend session — state_at() now serves
-		# interpolated states (D58); land the camera on the new body.
+		# interpolated states (D58); land the camera on the new body. M9 (D76):
+		# a "disk" source means the serve came from a previous session's cache
+		# (offline-safe) — say so instead of implying a live fetch.
 		scene.focus_body(id)
-		_status_label.text = "Window ready for ID %d — camera following. (%s)" % [id, message]
+		if source == "disk":
+			_status_label.text = "Window ready for ID %d — camera following (served from the offline disk cache)." % id
+		elif message != "":
+			_status_label.text = "Window ready for ID %d — camera following (%s)." % [id, message]
+		else:
+			_status_label.text = "Window ready for ID %d — camera following." % id
 	else:
-		_status_label.text = "Fetch failed for ID %d: %s" % [id, message]
+		# M9 error surfacing: a failed refresh still leaves the body on screen
+		# when an earlier window is cached (map or disk) — report that instead
+		# of implying the body is dead.
+		var bp = scene.backend_provider()
+		var cached := false
+		if bp != null:
+			var w: Dictionary = bp.window(id)
+			cached = bool(w["found"])
+		if cached:
+			_status_label.text = "Live update failed for ID %d (%s) — the body still uses its cached window." % [id, message]
+		else:
+			_status_label.text = "Fetch failed for ID %d: %s" % [id, message]
