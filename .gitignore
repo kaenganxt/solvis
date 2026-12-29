@@ -4,9 +4,10 @@ backend/target/
 # Godot editor/cache directory (regenerated on editor open)
 game/.godot/
 
-# Local Godot 4.8 documentation reference — untracked (459 MB).
-# See AGENTS.md §3 (W1); restore on a fresh checkout with:
-#   git clone -b 4.8 https://github.com/godotengine/godot-docs godot-docs
+# Local Godot 4.8 documentation reference — untracked (~459 MB restored).
+# See AGENTS.md §3 (W1); restore on a fresh checkout with a SHALLOW clone
+# (--depth 1 = branch tip only; a plain clone pulls the full history):
+#   git clone --depth 1 -b 4.8 https://github.com/godotengine/godot-docs godot-docs
 godot-docs/
 
 # Editor/OS cruft

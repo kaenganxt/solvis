@@ -54,9 +54,15 @@ Annotated file-level tree: PLAN.md §5.
 | W2 | Cross-check exact names against the build dump | `backend/godot-api/extension_api.json` (vendored 4.8 dump) is authoritative for which properties/enums **exist** in this build — but it carries names/types only, no defaults or semantics; use `godot-docs` for those. |
 | W3 | Runtime beats docs when they disagree | This build deviates from documented 4.8 behaviour in ways the docs cannot show (§4 catalogue; D52). When docs and observed behaviour conflict, the runtime is right: verify empirically with a small probe script (precedents: `game/probes/light_probe.gd`, `game/probes/bg_probe.gd`; run pattern in §6) and record the quirk here in §4. |
 
-`godot-docs/` is **untracked** (459 MB). If it is missing on a fresh checkout,
-restore it with:
-`git clone -b 4.8 https://github.com/godotengine/godot-docs godot-docs`
+`godot-docs/` is **untracked** (~459 MB restored: ~209 MB pack + ~249 MB
+worktree). If it is missing on a fresh checkout, restore it with a **shallow**
+clone — `--depth 1` fetches only the 4.8 branch tip (the docs are a snapshot;
+a plain clone would pull the repository's full history — years of docs — for
+nothing):
+
+`git clone --depth 1 -b 4.8 https://github.com/godotengine/godot-docs godot-docs`
+
+(If history is ever needed inside `godot-docs/`: `git fetch --unshallow`.)
 
 ## 4. Godot 4.8 quirks (this build — probe-verified)
 
