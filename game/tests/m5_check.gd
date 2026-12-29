@@ -197,6 +197,17 @@ func _test_scene() -> void:
 		"all %d bodies have mesh nodes" % Mock.ORDER.size())
 	_check(label_count == Mock.ORDER.size(),
 		"all bodies carry a correctly-named label")
+	# Label text scales with the body (D73): the Sun's 100-u sphere gets a
+	# ~25.6-u-tall name (not the old fixed 0.64-u floor text); tiny bodies
+	# keep the 0.64-u floor.
+	var sun_label = sys.get_body_label(Mock.SUN)
+	var sun_h: float = float(sun_label.font_size) * float(sun_label.pixel_size)
+	_check(sun_h > 10.0,
+		"big-planet label text scales with the body (Sun text %.1f u tall)" % sun_h)
+	var moon_label = sys.get_body_label(Mock.MOON)
+	var moon_h: float = float(moon_label.font_size) * float(moon_label.pixel_size)
+	_check(absf(moon_h - 0.64) < 1e-6,
+		"tiny-body labels keep the 0.64-u floor text (Moon %.2f u)" % moon_h)
 	_check(orbit_count == Mock.ORDER.size() - 2,
 		"orbit meshes for the %d orbiting bodies (none for Sun/Voyager)" % (Mock.ORDER.size() - 2))
 

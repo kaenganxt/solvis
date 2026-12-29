@@ -111,7 +111,7 @@ func _sync_target_label() -> void:
 	if rig.mode == CameraRigScript.MODE_FREE:
 		_target_label.text = "Free camera — WASD + mouse (ESC returns to follow)"
 		return
-	if int(rig.follow_id) < 0:
+	if int(rig.follow_id) == int(CameraRigScript.NO_FOLLOW_TARGET):
 		_target_label.text = "Follow camera — parked (no target)"
 		return
 	var d := float(rig.follow_distance)

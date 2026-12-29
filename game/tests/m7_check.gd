@@ -12,7 +12,8 @@ extends SceneTree
 ##       on body + view_dir*distance, with view_dir snapped to the constant
 ##       ecliptic elevation (FOLLOW_ELEVATION_DEG over the scene X–Y plane);
 ##       the critically damped spring converges onto a target that MOVES
-##       (body drift with the sim clock).
+##       (body drift with the sim clock); negative ids (Voyager 1 = -31)
+##       track as real targets (parked sentinel compared with ==, not < 0).
 ##   (c) Animated focus transitions: smoothstep approach is monotonic, lands
 ##       on the target, then hands the camera to the spring.
 ##   (d) Free camera (ecliptic frame): mode switch flips `current` with
@@ -210,6 +211,23 @@ func _test_spring(rig, fake) -> void:
 	rig.set_follow_distance(-5.0)
 	_check(float(rig.get("follow_distance")) >= 0.0,
 		"set_follow_distance clamps to MIN (0 u)")
+
+	# Negative ids are REAL targets (mock Voyager 1 = -31): the parked
+	# sentinel is compared with ==, never < 0 — the spring must track the
+	# body (the old `< 0` check treated -31 as parked: jump-only, no
+	# follow, HUD "no target"; user-reported).
+	fake.set_pos(Mock.VOYAGER1, Vector3(50.0, 25.0, 10.0))
+	rig.follow_body(Mock.VOYAGER1, 50.0, false)
+	_check(int(rig.get("follow_id")) == Mock.VOYAGER1,
+		"negative id (-31) is a real follow target, not 'parked'")
+	var vdir: Vector3 = (rig.get("_camera").position - fake.pos(Mock.VOYAGER1)).normalized()
+	fake.set_pos(Mock.VOYAGER1, Vector3(200.0, 100.0, 0.0)) # the clock drifts it
+	for i in 60:
+		rig.step_follow(1.0 / 60.0)
+	var vcam: Vector3 = rig.get("_camera").position
+	var vtarget: Vector3 = fake.pos(Mock.VOYAGER1) + vdir * 50.0
+	_check(vcam.distance_to(vtarget) < 1.0,
+		"spring tracks a negative-id body (Voyager 1 = -31, gap %s u)" % str(vcam.distance_to(vtarget)))
 
 # --- (c) animated focus transitions -------------------------------------------------
 
@@ -429,6 +447,9 @@ func _test_scene_integration() -> void:
 	rig.follow_body(Mock.EARTH, 100.0, false)
 	_check(absf(float(slider.value) - 2.0) < 1e-6 and String(label.text).contains("Earth"),
 		"follow at 100 u syncs slider (2.0) and names the target (got '%s')" % label.text)
+	rig.follow_body(Mock.VOYAGER1, 50.0, false) # negative id: real target, not "parked"
+	_check(String(label.text).contains("Voyager 1") and not String(label.text).contains("parked"),
+		"negative-id target (Voyager 1 = -31) is named, never 'parked' (got '%s')" % label.text)
 
 # --- (f) scale at extremes --------------------------------------------------------------
 

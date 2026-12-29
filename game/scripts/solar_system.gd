@@ -90,9 +90,15 @@ const MAX_RADIUS_UNITS := 100.0
 const FOCUS_RADIUS_FACTOR := 4.0
 const FOCUS_MIN_DISTANCE := 20.0
 
-## Label standoff above the body along the ecliptic normal: text height
-## (font_size 32 × pixel_size 0.02 = 0.64 u) plus a gap, so the billboarded
+## Label text: font_size × pixel_size = text height in world units. The
+## pixel size SCALES with the body radius (LABEL_SIZE_PER_RADIUS) with a
+## floor (LABEL_MIN_PIXEL_SIZE → 0.64 u): a fixed 0.64 u made the names of
+## the big planets (Sun 100 u, Jupiter ~35 u) barely readable. Standoff
+## above the sphere = max(LABEL_STANDOFF, text height), so the billboarded
 ## name never overlaps the sphere it labels.
+const LABEL_FONT_SIZE := 32
+const LABEL_MIN_PIXEL_SIZE := 0.02
+const LABEL_SIZE_PER_RADIUS := 0.008
 const LABEL_STANDOFF := 2.0
 
 ## Orbit line sampling: one full revolution of each body's (mock) orbit, closed
@@ -228,6 +234,9 @@ func _build() -> void:
 		if _provider.has_orbit_line(id):
 			_add_orbit_line(id)
 
+	# Labels aim along screen-up for the opening camera framing (D73).
+	_place_labels()
+
 ## Build one body: sphere mesh + material + a billboarded label, parented under
 ## the universe root. Position is filled in by _refresh_positions().
 ##
@@ -269,25 +278,33 @@ func _add_body(id: int, meta: Dictionary = {}) -> void:
 	node.material_override = mat
 	_universe_root.add_child(node)
 
-	# Label: billboarded text floating above the body along the ECLIPTIC
-	# normal (scene +Z — the local "up" of the orbital plane), not along
-	# Godot's +Y: the old +Y offset put the label sideways in screen space
-	# where sphere geometry clipped it. no_depth_test keeps it visible from
-	# every angle (billboard + depth test hid labels inside the sphere).
+	# Label: billboarded text floating above the body ALONG SCREEN UP of the
+	# active camera (see _place_labels), sized with the body (D73): a fixed
+	# 0.64-u text was barely readable on the big planets (Sun 100 u, Jupiter
+	# ~35 u). no_depth_test keeps it visible from every angle (billboard +
+	# depth test used to clip labels inside their own sphere).
 	var label := Label3D.new()
 	label.name = "Label"
 	label.text = _body_name(id, meta)
-	label.font_size = 32
-	label.pixel_size = 0.02
+	# Text height = font_size × pixel_size, scaled with the body radius
+	# (floor 0.64 u): height = 32 × max(0.02, 0.008 × r) = max(0.64, 0.256 × r).
+	var label_px := maxf(LABEL_MIN_PIXEL_SIZE, float(r) * LABEL_SIZE_PER_RADIUS)
+	label.font_size = LABEL_FONT_SIZE
+	label.pixel_size = label_px
+	var text_h := float(label.font_size) * label_px
 	# Billboard on. This build's Label3D billboard enum is
 	# 0=Disabled, 1=Enabled, 2=Y-Billboard (probe-verified; no named
 	# constants exist for it, so use the literal).
 	label.billboard = 1
 	label.outline_size = 8
 	label.no_depth_test = true
-	# Standoff = radius + text height (font_size 32 × pixel_size 0.02 = 0.64 u)
-	# + gap, along the ecliptic normal (body nodes carry an identity basis).
-	label.position = Vector3(0.0, 0.0, r + LABEL_STANDOFF)
+	# Standoff above the body: radius + max(gap, text height). The DIRECTION
+	# of the offset is screen-up, not a fixed axis (see _place_labels): the
+	# ecliptic normal (+Z) reads "up" only in views aimed with ECLIPTIC_UP
+	# (follow views), while the steep opening framing projects it screen-
+	# DOWN — labels used to sink into the sphere's bottom edge there.
+	var off := r + maxf(LABEL_STANDOFF, text_h)
+	label.position = Vector3(0.0, 0.0, off) # provisional; _place_labels re-aims
 	node.add_child(label)
 
 	var layer := _layer_for(id, meta)
@@ -295,6 +312,7 @@ func _add_body(id: int, meta: Dictionary = {}) -> void:
 		"node": node,
 		"label": label,
 		"radius_units": r,
+		"label_off": off,
 		"layer": layer,
 	}
 	# Layer toggles apply to bodies added at runtime too: honour the current
@@ -446,6 +464,7 @@ func _on_camera_moved(pos: Vector3) -> void:
 	# against the new anchor. A focused body sits at its focus standoff from
 	# the camera (local = -view_dir * distance), not collapsed to ~0.
 	_refresh_positions()
+	_place_labels() # labels ride screen-up of the new camera pose (D73)
 
 ## Translate every orbit-line node by -delta (the bake is camera-relative:
 ## world pos = camera + node_offset + vertex must stay the true orbit point).
@@ -453,6 +472,23 @@ func _shift_orbit_lines(delta: Vector3) -> void:
 	for id in _orbit_nodes:
 		var node: MeshInstance3D = _orbit_nodes[id]
 		node.position -= delta
+
+## Place every label at its standoff ALONG SCREEN UP of the active camera
+## (the camera basis's Y column, in world space — body nodes carry identity
+## bases, so local == world direction). Screen-up is right in every view:
+## follow views aim with ECLIPTIC_UP (screen-up ≈ the ecliptic normal), the
+## steep opening framing does not (there +Z projects screen-DOWN, which is
+## why fixed-axis offsets used to sink into the spheres). Fired on every
+## camera move from _on_camera_moved, and once at the end of _build().
+func _place_labels() -> void:
+	var cam := active_camera()
+	if cam == null:
+		return
+	var up: Vector3 = cam.global_basis * Vector3(0.0, 1.0, 0.0)
+	for id in _bodies:
+		var rec = _bodies[id] # untyped dict: dynamic access, := cannot infer
+		var label: Label3D = rec["label"]
+		label.position = up * float(rec["label_off"])
 
 ## Move the camera to a size-appropriate distance from body `id` (follow
 ## mode): distance = rendered radius × FOCUS_RADIUS_FACTOR, floored at

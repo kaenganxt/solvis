@@ -42,6 +42,12 @@ class_name CameraRig
 const MODE_FOLLOW := "follow"
 const MODE_FREE := "free"
 
+## Parked-state sentinel for `follow_id`: compared with ==/!=, NEVER < 0 —
+## catalog ids can be negative (mock Voyager 1 = -31), and the old `< 0`
+## checks treated that as "parked": the spring never tracked the body and
+## the HUD read "no target" (user-reported).
+const NO_FOLLOW_TARGET := -1
+
 ## Follow-distance range (units; 1 u = 100 000 km). The UI slider spans
 ## 1…10 000 u on a log10 scale; focus snaps ride at distance 0.
 const MIN_FOLLOW_DISTANCE := 0.0
@@ -94,7 +100,7 @@ signal mode_changed(new_mode: String)
 signal follow_changed(id: int, distance: float)
 
 var mode := MODE_FOLLOW
-var follow_id := -1 # -1 = parked (no body tracked)
+var follow_id := NO_FOLLOW_TARGET # parked (no body tracked)
 var follow_distance := DEFAULT_FOLLOW_DISTANCE
 
 var _camera: Camera3D # the follow camera ("Camera" in CameraRig.tscn)
@@ -170,7 +176,7 @@ func set_mode(new_mode: String) -> void:
 		_camera.current = true
 		_free_camera.current = false
 		Input.mouse_mode = Input.MOUSE_MODE_VISIBLE
-		if follow_id >= 0:
+		if follow_id != NO_FOLLOW_TARGET:
 			_offset_dir = _view_direction_from(_camera.position, body_position(follow_id))
 		_announce()
 	mode_changed.emit(mode)
@@ -255,7 +261,7 @@ func snap_camera_to(pos: Vector3) -> void:
 	if mode != MODE_FOLLOW:
 		set_mode(MODE_FOLLOW)
 	_transition_active = false
-	follow_id = -1
+	follow_id = NO_FOLLOW_TARGET
 	_camera.position = pos
 	_spring_pos = pos
 	_spring_vel = Vector3.ZERO
@@ -264,7 +270,7 @@ func snap_camera_to(pos: Vector3) -> void:
 ## One spring tick toward the follow target (deterministic step for the
 ## harness; _process drives it at frame delta).
 func step_follow(dt: float) -> void:
-	if follow_id < 0 or _transition_active:
+	if follow_id == NO_FOLLOW_TARGET or _transition_active:
 		return
 	var target := body_position(follow_id) + _offset_dir * follow_distance
 	var accel := SPRING_OMEGA * SPRING_OMEGA * (target - _spring_pos) - 2.0 * SPRING_OMEGA * _spring_vel
@@ -358,7 +364,7 @@ func _process(delta: float) -> void:
 		return
 	if _transition_active:
 		step_transition(dt)
-	elif follow_id >= 0:
+	elif follow_id != NO_FOLLOW_TARGET:
 		step_follow(dt)
 
 ## Announce a camera move — but only when it actually moved (a parked camera
