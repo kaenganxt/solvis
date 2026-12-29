@@ -1,0 +1,404 @@
+//! Solvis GDExtension adapter.
+//!
+//! Thin bridge exposing [`solvis_core`] to Godot 4.8. Built as a `cdylib`
+//! named `solvis`; the Godot side loads it via `game/solvis.gdextension`
+//! (entry symbol `gdext_rust_init`, the godot-rust default).
+//!
+//! Build (from `backend/`):
+//! ```sh
+//! cargo build -p solvis-gdext
+//! ```
+//! The API JSON paths are provided by `backend/.cargo/config.toml`.
+
+mod worker;
+
+use godot::prelude::*;
+use solvis_core::catalog::{Body, BodyId, BodyKind, Catalog};
+use solvis_core::time::JulianDate;
+use worker::{Job, JobEvent, WorkerHandle};
+
+/// The GDExtension entry point. Godot calls `gdext_rust_init` (the default
+/// entry symbol) to load this library and register the classes below.
+struct SolvisExtension;
+
+#[gdextension]
+unsafe impl ExtensionLibrary for SolvisExtension {}
+
+/// Default on-disk cache directory for ephemeris windows (D36):
+/// `$HOME/.cache/solvis`. Falls back to a cwd-relative path when `HOME` is
+/// unset so headless / test runs never fail to locate it.
+fn default_cache_dir() -> std::path::PathBuf {
+    std::env::var_os("HOME")
+        .map(std::path::PathBuf::from)
+        .map(|h| h.join(".cache").join("solvis"))
+        .unwrap_or_else(|| std::path::PathBuf::from(".cache").join("solvis"))
+}
+
+/// Stable string form of a `BodyKind` for GDScript.
+fn kind_str(kind: BodyKind) -> &'static str {
+    match kind {
+        BodyKind::Star => "star",
+        BodyKind::Planet => "planet",
+        BodyKind::Moon => "moon",
+        BodyKind::DwarfPlanet => "dwarf_planet",
+        BodyKind::Spacecraft => "spacecraft",
+        BodyKind::SmallBody => "small_body",
+    }
+}
+
+/// Box an `Option<f64>` as a `Variant` (value or nil). `Option<T>` has no
+/// `ToGodot` impl for scalar `T` (D39), so map it manually.
+fn opt_f64(v: Option<f64>) -> Variant {
+    match v {
+        Some(x) => Variant::from(x),
+        None => Variant::nil(),
+    }
+}
+
+/// Representative RGB for a body, for the visualiser's procedural-colour
+/// fallback (D3). Keyed by name when known, else by kind.
+fn color_for(body: &Body) -> (f64, f64, f64) {
+    match body.name.to_lowercase().as_str() {
+        "sun" => (1.0, 0.85, 0.3),
+        "mercury" => (0.7, 0.7, 0.65),
+        "venus" => (0.9, 0.75, 0.45),
+        "earth-moon barycenter" => (0.55, 0.55, 0.65),
+        "earth" => (0.3, 0.55, 1.0),
+        "moon" => (0.8, 0.8, 0.75),
+        "mars" => (0.9, 0.45, 0.25),
+        "jupiter" => (0.85, 0.7, 0.5),
+        "saturn" => (0.95, 0.85, 0.5),
+        "uranus" => (0.6, 0.85, 0.9),
+        "neptune" => (0.3, 0.4, 0.95),
+        "pluto" => (0.75, 0.6, 0.5),
+        _ => match body.kind {
+            BodyKind::Star => (1.0, 0.85, 0.3),
+            BodyKind::Planet => (0.6, 0.6, 0.7),
+            BodyKind::Moon => (0.8, 0.8, 0.75),
+            BodyKind::DwarfPlanet => (0.7, 0.6, 0.5),
+            BodyKind::Spacecraft => (0.5, 0.9, 0.5),
+            BodyKind::SmallBody => (0.6, 0.5, 0.4),
+        },
+    }
+}
+
+/// A `{r,g,b}` colour dict of floats (D37: a nested dict rather than a Godot
+/// `Color`, to avoid container-conversion pitfalls; GDScript builds the
+/// `Color` from it).
+fn rgb_dict(r: f64, g: f64, b: f64) -> VarDictionary {
+    let mut d = VarDictionary::new();
+    d.set("r", r);
+    d.set("g", g);
+    d.set("b", b);
+    d
+}
+
+/// Render a catalog `Body` as a GDScript dictionary. Field names follow the
+/// core `Body` struct fields (D40). Shared by `catalog()` and `meta()`.
+fn body_to_dict(body: &Body) -> VarDictionary {
+    let mut d = VarDictionary::new();
+    d.set("id", body.id.0);
+    d.set("name", body.name.as_str());
+    d.set("kind", kind_str(body.kind));
+
+    let parent = match body.parent {
+        Some(p) => Variant::from(p.0),
+        None => Variant::nil(),
+    };
+    d.set("parent_id", &parent);
+
+    d.set("radius_km", &opt_f64(body.radius_km));
+    d.set("axial_tilt_deg", &opt_f64(body.axial_tilt_deg));
+    d.set("spin_period_hr", &opt_f64(body.spin_period_hr));
+
+    d.set("texture_key", body.name.to_lowercase());
+
+    let (r, g, b) = color_for(body);
+    d.set("color", &rgb_dict(r, g, b));
+
+    d
+}
+
+/// A Godot-facing facade over `solvis-core`.
+///
+/// Exposed as a `RefCounted` script class named `SolvisBackend`. Instantiate
+/// from GDScript (`var backend := SolvisBackend.new()`) to query the catalog,
+/// request ephemeris windows, and read interpolated states.
+#[derive(GodotClass)]
+#[class(init, base=RefCounted)]
+pub struct SolvisBackend {
+    base: Base<RefCounted>,
+    /// The default planetary catalog, populated at construction.
+    #[init(val = Catalog::default_planetary())]
+    catalog: Catalog,
+    /// Background Horizons fetch worker (D30/D33). Spawned eagerly; the worker
+    /// thread exits when this handle is dropped (last reference freed).
+    #[init(val = worker::spawn(default_cache_dir()))]
+    worker: WorkerHandle,
+}
+
+#[godot_api]
+impl SolvisBackend {
+    /// Number of bodies in the default catalog.
+    #[func]
+    pub fn catalog_count(&self) -> i32 {
+        self.catalog.len() as i32
+    }
+
+    /// Name of the body at `index` in a deterministic (id-sorted) order.
+    #[func]
+    pub fn body_name(&self, index: i32) -> GString {
+        let mut bodies: Vec<&Body> = self.catalog.iter().collect();
+        bodies.sort_by_key(|b| b.id.0);
+        match bodies.get(index as usize) {
+            Some(b) => GString::from(b.name.as_str()),
+            None => GString::default(),
+        }
+    }
+
+    /// Horizons catalog id of the body at `index` (id-sorted order).
+    #[func]
+    pub fn body_id(&self, index: i32) -> i64 {
+        let mut bodies: Vec<&Body> = self.catalog.iter().collect();
+        bodies.sort_by_key(|b| b.id.0);
+        match bodies.get(index as usize) {
+            Some(b) => b.id.0,
+            None => 0,
+        }
+    }
+
+    // --- Time conversions (STATIC — D57: Rust owns the time model) ----------
+    //
+    // These are pure functions with no `self`: they are registered as STATIC
+    // class methods so GDScript can call them (`SolvisBackend.date_to_jd(...)`)
+    // WITHOUT instantiating `SolvisBackend`, whose `#[init]` eagerly spawns the
+    // Horizons worker thread + touches the disk cache. The GDScript time
+    // providers (mock / backend) reach these directly, so the whole simulation
+    // clock stays backend-free unless real ephemeris is actually requested —
+    // the mock-first invariant (D49) holds for time as it does for state.
+    // The civil-date algorithm lives ONLY here (solvis-core/src/time.rs); the
+    // GDScript side never re-implements it.
+
+    /// Convert a calendar date (`YYYY-MM-DD`, UT midnight) to a Julian Date.
+    /// Returns `-1.0` if the date cannot be parsed.
+    #[func]
+    pub fn date_to_jd(date: GString) -> f64 {
+        let s = date.to_string();
+        match JulianDate::from_calendar(&s) {
+            Some(jd) => jd.0,
+            None => -1.0,
+        }
+    }
+
+    /// Convert a Julian Date to a calendar date (`YYYY-MM-DD`).
+    /// Returns an empty string if it cannot be converted.
+    #[func]
+    pub fn jd_to_date(jd: f64) -> GString {
+        let j = JulianDate(jd);
+        match j.to_calendar() {
+            Some(s) => GString::from(s.as_str()),
+            None => GString::default(),
+        }
+    }
+
+    /// Unix seconds (since 1970-01-01 00:00 UT) -> Julian Date.
+    /// Mirrors `JulianDate::from_unix_secs`.
+    #[func]
+    pub fn unix_to_jd(secs: f64) -> f64 {
+        JulianDate::from_unix_secs(secs).0
+    }
+
+    /// Julian Date -> Unix seconds (since 1970-01-01 00:00 UT).
+    /// Mirrors `JulianDate::to_unix_secs`.
+    #[func]
+    pub fn jd_to_unix(jd: f64) -> f64 {
+        JulianDate(jd).to_unix_secs()
+    }
+
+    /// Julian Date -> `YYYY-MM-DD HH:MM:SS` UT — the calendar-datetime wire
+    /// format the live Horizons API accepts for START_TIME/STOP_TIME (D32),
+    /// seconds rounded to nearest. Empty string when the JD is not finite.
+    /// Mirrors `JulianDate::to_calendar_dt`.
+    #[func]
+    pub fn jd_to_datetime(jd: f64) -> GString {
+        let j = JulianDate(jd);
+        match j.to_calendar_dt() {
+            Some(s) => GString::from(s.as_str()),
+            None => GString::default(),
+        }
+    }
+
+    /// The full catalog as an array of dictionaries (id-sorted). Each entry:
+    /// `{id, name, kind, parent_id, radius_km, axial_tilt_deg, spin_period_hr,
+    /// texture_key, color:{r,g,b}}`.
+    #[func]
+    pub fn catalog(&self) -> VarArray {
+        let mut bodies: Vec<&Body> = self.catalog.iter().collect();
+        bodies.sort_by_key(|b| b.id.0);
+        let mut out = VarArray::new();
+        for b in bodies {
+            let d = body_to_dict(b);
+            out.push(&d);
+        }
+        out
+    }
+
+    /// Metadata for one body by Horizons id (synchronous catalog lookup, D34).
+    /// Returns the same dict shape as `catalog()` plus a `found` flag; an id
+    /// absent from the catalog yields `{id, found:false}`.
+    #[func]
+    pub fn meta(&self, id: i64) -> VarDictionary {
+        match self.catalog.get(BodyId(id)) {
+            Some(b) => {
+                let mut d = body_to_dict(b);
+                d.set("found", true);
+                d
+            }
+            None => {
+                let mut d = VarDictionary::new();
+                d.set("id", id);
+                d.set("found", false);
+                d
+            }
+        }
+    }
+
+    /// Enqueue a non-blocking ephemeris-window fetch for every id in `ids`
+    /// (D30: the worker thread does the I/O; this call never blocks). Each id
+    /// is queried heliocentrically (`center = "@10"`) over `[t0, t1]` (Julian
+    /// Dates) with `STEP_SIZE = step` (e.g. `"1d"`, `"1h"`, `"10m"`). Returns
+    /// the number of jobs successfully enqueued. Poll [`Self::poll_ready`] for
+    /// outcomes; the resulting windows land in the shared map for
+    /// [`Self::window_snapshot`] / [`Self::state_at`].
+    #[func]
+    pub fn request_window(&self, ids: VarArray, t0: f64, t1: f64, step: GString) -> i32 {
+        let center = "@10".to_string();
+        let step_str = step.to_string();
+        let mut submitted = 0;
+        for v in ids.iter_shared() {
+            // GDScript passes plain ints; a strict i64 extraction skips
+            // anything that is not an integer (logged as a skipped id).
+            if let Ok(id) = v.try_to::<i64>() {
+                let job = Job {
+                    id,
+                    center: center.clone(),
+                    start_jd: t0,
+                    stop_jd: t1,
+                    step: step_str.clone(),
+                };
+                if self.worker.submit(job) {
+                    submitted += 1;
+                }
+            }
+        }
+        submitted
+    }
+
+    /// Drain the worker's finished-job queue (main thread only, D30). Each
+    /// event becomes `{id, ok, message}`; `ok=true` means the window is now in
+    /// the shared map (served from the map, the disk cache, or a fresh fetch),
+    /// `ok=false` carries a human-readable `message`. Call this every frame (or
+    /// on a timer) to learn when requested windows are ready.
+    #[func]
+    pub fn poll_ready(&self) -> VarArray {
+        let mut out = VarArray::new();
+        for event in self.worker.drain_events() {
+            let mut d = VarDictionary::new();
+            match event {
+                // The worker already inserted the window into the shared map,
+                // so the cloned `window` here is redundant — report status only.
+                JobEvent::Ready { id, .. } => {
+                    d.set("id", id);
+                    d.set("ok", true);
+                    d.set("message", "");
+                }
+                JobEvent::Failed { id, message } => {
+                    d.set("id", id);
+                    d.set("ok", false);
+                    d.set("message", message.as_str());
+                }
+            }
+            out.push(&d);
+        }
+        out
+    }
+
+    /// The full sampled trajectory for `id` as parallel packed arrays (D35):
+    /// `{found, count, times, states, start_jd, stop_jd}`. `times` is one JD
+    /// per sample; `states` is 6 consecutive floats per sample
+    /// `[x_km, y_km, z_km, vx_km_s, vy_km_s, vz_km_s]`. Rust owns the
+    /// interpolation between these samples — [`Self::state_at`] answers any
+    /// instant from the cached window, so GDScript never interpolates and no
+    /// per-frame IPC is needed. Falls back to the disk cache when the
+    /// in-memory map has no window for `id`.
+    #[func]
+    pub fn window_snapshot(&self, id: i64) -> VarDictionary {
+        let mut d = VarDictionary::new();
+        d.set("id", id);
+        let window = self.worker.cached_window(id).or_else(|| self.worker.disk_window(id));
+        match window {
+            Some(w) => {
+                let n = w.records.len();
+                let mut times = Vec::with_capacity(n);
+                let mut states = Vec::with_capacity(n * 6);
+                for r in &w.records {
+                    times.push(r.jd);
+                    states.extend_from_slice(&[
+                        r.state.x_km,
+                        r.state.y_km,
+                        r.state.z_km,
+                        r.state.vx_km_s,
+                        r.state.vy_km_s,
+                        r.state.vz_km_s,
+                    ]);
+                }
+                let times_arr = PackedFloat64Array::from(times);
+                let states_arr = PackedFloat64Array::from(states);
+                d.set("found", true);
+                d.set("count", n as i32);
+                d.set("times", &times_arr);
+                d.set("states", &states_arr);
+                d.set("start_jd", &opt_f64(w.start_jd()));
+                d.set("stop_jd", &opt_f64(w.stop_jd()));
+            }
+            None => {
+                d.set("found", false);
+                d.set("count", 0);
+                d.set("times", &PackedFloat64Array::new());
+                d.set("states", &PackedFloat64Array::new());
+                d.set("start_jd", &Variant::nil());
+                d.set("stop_jd", &Variant::nil());
+            }
+        }
+        d
+    }
+
+    /// Interpolated state vector for `id` at Julian Date `jd` (D35: singular,
+    /// per-id lookup served from the shared window map with a disk-cache
+    /// fallback — not a fresh TLIST spot-query). Returns `{found, jd, id, x, y,
+    /// z, vx, vy, vz}` in km / km·s⁻¹, or `{found:false, message}` when no
+    /// window covers `id`.
+    #[func]
+    pub fn state_at(&self, id: i64, jd: f64) -> VarDictionary {
+        let mut d = VarDictionary::new();
+        d.set("id", id);
+        d.set("jd", jd);
+        let window = self.worker.cached_window(id).or_else(|| self.worker.disk_window(id));
+        match window.and_then(|w| w.state_at(jd)) {
+            Some(sv) => {
+                d.set("found", true);
+                d.set("x", sv.x_km);
+                d.set("y", sv.y_km);
+                d.set("z", sv.z_km);
+                d.set("vx", sv.vx_km_s);
+                d.set("vy", sv.vy_km_s);
+                d.set("vz", sv.vz_km_s);
+            }
+            None => {
+                d.set("found", false);
+                d.set("message", "no window (or empty window) cached for this id");
+            }
+        }
+        d
+    }
+}

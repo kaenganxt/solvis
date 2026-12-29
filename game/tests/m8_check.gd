@@ -1,0 +1,470 @@
+extends SceneTree
+## M8 headless verification harness (PLAN.md §8, "Object management UI +
+## spacecraft"). Four groups:
+##
+##   (a) mock ephemeris provider — the formalised provider interface
+##       (PLAN.md §11) against mock_ephemeris.gd: catalog order/view,
+##       state delegation, unknown-id guards, window_snapshot layout
+##       (D37/D40), orbit geometry, layer mapping.
+##   (b) backend ephemeris provider — same interface against the LIVE
+##       session (skipped gracefully when the extension is not registered):
+##       meta() `found` validation incl. the 400-is-an-asteroid trap (the
+##       Moon is 301), catalog shape, cached-window state_at/snapshot
+##       (disk cache, D35 — offline-safe), layer mapping. No bare
+##       `SolvisBackend` identifier anywhere: the file parses without the
+##       extension (same pattern as m6 group (b)).
+##   (c) SolarSystem3D scene + UiObjectPanel integration (mock-first):
+##       panel built with all layers on, NO implicit backend session
+##       (D64), layer toggles via scene API AND checkbox wiring, catalog
+##       search filter + selection focus, add-by-ID input validation,
+##       add_body_from_meta meta pipeline (nil radius -> clamp), the
+##       public M8 API surface.
+##   (d) backend mission-window flow (skipped without the extension):
+##       lazy session opt-in, add-by-ID through the panel (already-rendered
+##       + 400-trap statuses), panel-driven Fetch with a disk-cache-covered
+##       JD range (offline-safe), poll-to-settle, camera focus on success,
+##       backend-served state after the window lands.
+##
+## Run:  timeout 180 godot --headless --path game --script res://tests/m8_check.gd
+## Exit code 0 = every check passed.
+##
+## NOTE (same pattern as m5/m6/m7): scene/panel internals are reached through
+## plain (untyped) vars and .get()/.call() — static resolution on base types
+## fails at parse time in this build, and the global-script-class cache is
+## empty for headless runs.
+
+const Mock := preload("res://scripts/mock_ephemeris.gd")
+const MockProviderScript := preload("res://scripts/mock_ephemeris_provider.gd")
+const BackendProviderPath := "res://scripts/backend_ephemeris_provider.gd"
+
+var _pass := 0
+var _fail := 0
+var _skip := 0
+
+func _initialize() -> void:
+	print("=== M8 headless verification ===")
+
+	# (a) mock provider interface conformance (pure — no tree, no extension).
+	_test_mock_provider()
+
+	# (b) backend provider (skipped if the extension is not registered).
+	_test_backend_provider()
+
+	# (c) scene + object panel (needs the tree; _ready fires on the first frame).
+	await _test_scene_panel()
+
+	# (d) backend mission-window flow (skipped without the extension).
+	await _test_backend_flow()
+
+	print("")
+	print("M8 result: %d passed, %d failed, %d skipped" % [_pass, _fail, _skip])
+	if _fail == 0:
+		print("ALL CHECKS PASSED")
+		quit(0)
+	else:
+		print("FAILURES PRESENT")
+		quit(1)
+
+# --- assertion helper ---------------------------------------------------------
+
+func _check(cond: bool, msg: String) -> void:
+	if cond:
+		_pass += 1
+		print("  PASS  ", msg)
+	else:
+		_fail += 1
+		print("  FAIL  ", msg)
+
+# --- (a) mock ephemeris provider: interface conformance ------------------------
+
+func _test_mock_provider() -> void:
+	print("--- (a) mock ephemeris provider (provider interface, mock source) ---")
+	var mp = MockProviderScript.new()
+	if mp == null:
+		_check(false, "mock_ephemeris_provider.gd instantiates")
+		return
+
+	# Catalog: ids == Mock.ORDER (deterministic build order), view entries well-formed.
+	var ids = mp.catalog_ids()
+	_check(ids == Mock.ORDER, "catalog_ids() == Mock.ORDER (13 bodies, deterministic)")
+	_check(ids.size() == 13, "catalog has 13 ids (12 planetary + Voyager 1)")
+	var entries = mp.catalog_view()
+	_check(entries.size() == 13, "catalog_view() has one entry per id")
+	var e0: Dictionary = entries[0]
+	_check(int(e0["id"]) == Mock.SUN and String(e0["name"]) == "Sun" and String(e0["kind"]) == "star",
+		"first entry is the Sun (star)")
+	var moon_kind := ""
+	var voy_kind := ""
+	for e in entries:
+		var d: Dictionary = e
+		if int(d["id"]) == Mock.MOON:
+			moon_kind = String(d["kind"])
+		if int(d["id"]) == Mock.VOYAGER1:
+			voy_kind = String(d["kind"])
+	_check(moon_kind == "moon", "Moon entry kind == 'moon'")
+	_check(voy_kind == "spacecraft", "Voyager 1 entry kind == 'spacecraft'")
+
+	# Ephemeris: delegation + guards.
+	var st = mp.state_at(Mock.EARTH, Mock.J2000)
+	var ref = Mock.state_at(Mock.EARTH, Mock.J2000)
+	_check(st.size() == 6 and ref.size() == 6, "state_at returns 6-float states")
+	var same := true
+	for i in 6:
+		if float(st[i]) != float(ref[i]):
+			same = false
+	_check(same, "state_at(Earth, J2000) delegates to Mock.state_at verbatim")
+	var unknown = mp.state_at(999999, Mock.J2000)
+	var zeros := true
+	for i in 6:
+		if float(unknown[i]) != 0.0:
+			zeros = false
+	_check(unknown.size() == 6 and zeros, "state_at(unknown id) -> six zeros (never crashes)")
+
+	# Window snapshot layout (D37/D40): found/count/times/states/start/stop.
+	var w = mp.window(Mock.EARTH)
+	_check(bool(w["found"]), "window(Earth) found")
+	var count := int(w["count"])
+	_check(count > 0, "window(Earth) has samples (count %d)" % count)
+	var times: PackedFloat64Array = w["times"]
+	var states: PackedFloat64Array = w["states"]
+	_check(times.size() == count and states.size() == count * 6, "times/states sizes match count")
+	_check(w["start_jd"] != null and w["stop_jd"] != null, "window carries start/stop JD")
+	var w2 = mp.window(999999)
+	_check(not bool(w2["found"]) and int(w2["count"]) == 0, "window(unknown id) -> found:false, count 0")
+
+	# Geometry: orbit lines / geocentric wiring.
+	_check(not mp.has_orbit_line(Mock.SUN), "Sun has no orbit line")
+	_check(mp.has_orbit_line(Mock.MOON), "Moon has an orbit line")
+	_check(not mp.has_orbit_line(Mock.VOYAGER1), "Voyager 1 has no closed orbit line")
+	_check(mp.is_geocentric(Mock.MOON) and not mp.is_geocentric(Mock.EARTH), "only the Moon is geocentric")
+	_check(mp.orbit_parent(Mock.MOON) == Mock.EARTH, "Moon's orbit parent is Earth")
+	_check(mp.orbit_parent(Mock.EARTH) == -1, "orbit_parent(Earth) == -1 (no parent)")
+	var pts = mp.orbit_line_points(Mock.MOON, 5)
+	_check(pts.size() == 5, "orbit_line_points honors n")
+	_check(mp.orbit_line_points(999999, 5).size() == 0, "orbit_line_points(unknown) -> empty (guard)")
+
+	# Layers + metadata.
+	_check(mp.layer_of(Mock.MOON) == "moons", "layer_of(Moon) == moons")
+	_check(mp.layer_of(Mock.SUN) == "planets", "layer_of(Sun) == planets")
+	_check(mp.layer_of(Mock.VOYAGER1) == "spacecraft", "layer_of(Voyager 1) == spacecraft")
+	_check(mp.layer_of(Mock.EARTH) == "planets", "layer_of(Earth) == planets")
+	_check(mp.body_name(Mock.MOON) == "Moon", "body_name(Moon)")
+	_check(mp.is_star(Mock.SUN) and not mp.is_star(Mock.EARTH), "is_star(Sun) only")
+	_check(mp.radius_km(Mock.EARTH) > 0.0, "radius_km(Earth) > 0")
+	_check(mp.color(Mock.SUN) is Color, "color(Sun) is a Color")
+	_check(mp.has(Mock.MOON) and not mp.has(400), "has(): Moon yes, 400 (asteroid) no")
+
+# --- (b) backend ephemeris provider (skipped without the extension) -----------
+
+func _test_backend_provider() -> void:
+	print("--- (b) backend ephemeris provider (live session, catalog + cached windows) ---")
+	if not ClassDB.class_exists("SolvisBackend"):
+		print("  SKIP  SolvisBackend not registered in this process (run the editor import pass, D9)")
+		_skip += 1
+		return
+	# Runtime load behind the ClassDB guard (D57/D64): the script's bare
+	# SolvisBackend global only resolves with the extension registered.
+	var script: Script = load(BackendProviderPath)
+	if script == null:
+		_check(false, "backend_ephemeris_provider.gd loads with the extension registered")
+		return
+	var bp = script.new()
+	if bp == null:
+		_check(false, "backend provider constructs (SolvisBackend session)")
+		return
+
+	# meta(): the §7 add-by-ID validation — `found` flags, incl. the traps.
+	var m301: Dictionary = bp.meta(Mock.MOON)
+	_check(bool(m301["found"]) and String(m301["name"]) == "Moon" and String(m301["kind"]) == "moon",
+		"meta(301) found: Moon (kind 'moon')")
+	var m400: Dictionary = bp.meta(400)
+	_check(not bool(m400["found"]), "meta(400) NOT found — the 400-is-an-asteroid trap is caught")
+	var mnone: Dictionary = bp.meta(999999)
+	_check(not bool(mnone["found"]), "meta(999999) not found")
+
+	# Catalog: 12 planetary bodies (no spacecraft, no asteroids), id-sorted.
+	var bids = bp.catalog_ids()
+	_check(bids.size() == 12, "backend catalog has 12 bodies (default_planetary)")
+	var sorted := true
+	var prev := -999999999
+	for id in bids:
+		var v := int(id)
+		if v < prev:
+			sorted = false
+		prev = v
+	_check(sorted, "catalog_ids() is id-sorted")
+	_check(bids.has(Mock.MOON) and not bids.has(Mock.VOYAGER1) and not bids.has(400),
+		"catalog: Moon in, Voyager 1 and 400 out")
+	var bview = bp.catalog_view()
+	_check(bview.size() == 12, "catalog_view() has one entry per catalog body")
+
+	# Cached window (disk cache, D35): Earth 2000-01-01..08 @1d is on disk —
+	# state_at/snapshot serve offline from it.
+	var st = bp.state_at(Mock.EARTH, Mock.J2000)
+	_check(st.size() == 6, "state_at returns 6 floats")
+	var dist := sqrt(float(st[0]) * float(st[0]) + float(st[1]) * float(st[1]) + float(st[2]) * float(st[2]))
+	_check(dist > 1.0e8 and dist < 2.0e8,
+		"state_at(Earth, J2000) lands Earth at ~1.5e8 km (heliocentric cache, got %.3e km)" % dist)
+	var unknown = bp.state_at(999999, Mock.J2000)
+	var zeros := true
+	for i in 6:
+		if float(unknown[i]) != 0.0:
+			zeros = false
+	_check(zeros, "state_at(uncached id) -> six zeros (never crashes)")
+
+	var snap = bp.window_snapshot(Mock.EARTH)
+	_check(bool(snap["found"]), "window_snapshot(Earth) found (disk-cache fallback)")
+	var count := int(snap["count"])
+	_check(count >= 2, "Earth window has >= 2 samples (count %d)" % count)
+	var times: PackedFloat64Array = snap["times"]
+	var states: PackedFloat64Array = snap["states"]
+	_check(times.size() == count and states.size() == count * 6, "snapshot sizes match count")
+	_check(snap["start_jd"] != null and snap["stop_jd"] != null, "snapshot carries start/stop JD")
+	var mono := true
+	for i in range(1, count):
+		if float(times[i]) <= float(times[i - 1]):
+			mono = false
+	_check(mono, "snapshot times are strictly increasing")
+	var snap2 = bp.window_snapshot(999999)
+	_check(not bool(snap2["found"]) and int(snap2["count"]) == 0, "window_snapshot(unknown) -> found:false")
+	var wpass = bp.window(Mock.EARTH) # window() is the snapshot passthrough
+	_check(bool(wpass["found"]), "window(Earth) passthrough == window_snapshot")
+
+	# Layers/geometry from catalog kinds (provisional orbit lines, D-note).
+	_check(bp.layer_of(Mock.MOON) == "moons", "layer_of(Moon) == moons (backend kind)")
+	_check(bp.layer_of(Mock.SUN) == "planets", "layer_of(Sun) == planets")
+	_check(bp.layer_of(Mock.PLUTO) == "planets", "layer_of(Pluto, dwarf planet) == planets")
+	_check(bp.has_orbit_line(Mock.EARTH), "planets claim an orbit line")
+	_check(not bp.has_orbit_line(Mock.SUN), "stars get no orbit line")
+	_check(not bp.has_orbit_line(Mock.VOYAGER1), "catalog-external ids get no orbit line")
+	_check(not bp.is_geocentric(Mock.MOON), "default catalog wires no geocentric parents yet (documented)")
+	_check(bp.orbit_parent(Mock.MOON) == -1, "orbit_parent(no wired parent) == -1")
+	_check(bp.body_name(Mock.MOON) == "Moon", "body_name(Moon)")
+	_check(bp.body_name(999999) == "ID 999999", "body_name(unknown) falls back to 'ID n'")
+	_check(bp.color(Mock.MOON) is Color, "color(Moon) is a Color")
+	_check(bp.color(999999) is Color, "color(unknown) falls back to the external palette")
+	_check(bp.has(Mock.EARTH) and not bp.has(400), "has(): Earth yes, 400 no")
+
+# --- (c) SolarSystem3D scene + UiObjectPanel (mock-first, no extension needed) -
+
+func _test_scene_panel() -> void:
+	print("--- (c) SolarSystem3D + UiObjectPanel integration (mock-first) ---")
+	var scene_res = load("res://scenes/SolarSystem3D.tscn")
+	_check(scene_res != null, "SolarSystem3D.tscn loads")
+	if scene_res == null:
+		return
+	var sys = scene_res.instantiate() # no _init args -> default mock provider (D49)
+	root.add_child(sys)
+	await process_frame
+	if sys.get_body_node(Mock.SUN) == null:
+		sys.call("_ready") # fallback: build manually if _ready() didn't fire
+	await process_frame
+	if sys.get_body_node(Mock.SUN) == null:
+		_check(false, "scene builds (Sun node exists)")
+		return
+
+	# Panel exists with its widget set, all three layers ON by default.
+	var ui = sys.get("_object_ui")
+	_check(ui != null and ui is CanvasLayer, "ObjectUI child exists (CanvasLayer)")
+	_check(ui != null and ui.get_node_or_null("ObjectControls") != null, "panel root 'ObjectControls' built")
+	var planets: Variant = ui.get("_planets_check")
+	var moons: Variant = ui.get("_moons_check")
+	var craft: Variant = ui.get("_spacecraft_check")
+	_check(planets != null and moons != null and craft != null, "three layer checkboxes exist")
+	_check(planets.button_pressed and moons.button_pressed and craft.button_pressed,
+		"all layers default ON (M5/M7 visual baseline untouched)")
+
+	# D64: the scene NEVER constructs the backend session implicitly.
+	_check(sys.backend_provider() == null, "no implicit backend session (D64: mock-first)")
+	_check(sys.get("_provider") != null, "scene provider injected (mock by default)")
+
+	# Catalog browser source: the scene's provider view (13 mock bodies).
+	var entries = sys.catalog_entries()
+	_check(entries.size() == 13, "catalog_entries() == provider catalog (13)")
+	var e0: Dictionary = entries[0]
+	_check(int(e0["id"]) == Mock.SUN, "browser starts at the Sun")
+
+	# Layer toggles via the scene API: bodies + labels + orbit lines hide together.
+	sys.set_layer_visible("moons", false)
+	var moon_node = sys.get_body_node(Mock.MOON)
+	var moon_label = sys.get_body_label(Mock.MOON)
+	var nodes = sys.get("_orbit_nodes")
+	var moon_orbit = nodes.get(Mock.MOON)
+	_check(moon_node != null and not moon_node.visible, "hidden layer: Moon node invisible")
+	_check(moon_label != null and not moon_label.visible, "hidden layer: Moon label invisible")
+	_check(moon_orbit != null and not moon_orbit.visible, "hidden layer: Moon orbit line invisible")
+	var earth_orbit = nodes.get(Mock.EARTH)
+	_check(earth_orbit != null and earth_orbit.visible, "other layers untouched (Earth orbit visible)")
+	sys.set_layer_visible("moons", true)
+	_check(moon_node.visible and moon_label.visible and moon_orbit.visible, "layer restored")
+
+	# Checkbox wiring (D56: Button.toggled fires on programmatic sets in this
+	# build — m6 relies on the same behaviour).
+	moons.button_pressed = false
+	_check(not sys.get_body_node(Mock.MOON).visible, "Moons checkbox OFF hides the Moon layer")
+	moons.button_pressed = true
+	_check(sys.get_body_node(Mock.MOON).visible, "Moons checkbox ON restores the Moon layer")
+
+	# Search filter: name/id substring, case-insensitive. NOTE: in this build
+	# LineEdit.text_changed does NOT fire on programmatic text sets (probed
+	# 2026-12-29 — the D56 quirk class), so the harness drives the handler
+	# directly through call() — the same idiom m7 uses for button handlers.
+	var search: Variant = ui.get("_search_edit")
+	var list: Variant = ui.get("_catalog_list")
+	search.text = "moon"
+	ui.call("_on_search_changed", "moon")
+	_check(list.item_count == 1, "search 'moon' narrows the catalog to 1 entry")
+	_check(int(list.get_item_metadata(0)) == Mock.MOON, "the one entry is the Moon (metadata carries the id)")
+	search.text = "399"
+	ui.call("_on_search_changed", "399")
+	_check(list.item_count == 1 and int(list.get_item_metadata(0)) == Mock.EARTH, "search '399' matches Earth by id")
+	search.text = ""
+	ui.call("_on_search_changed", "")
+	_check(list.item_count == 13, "empty search restores the full catalog")
+
+	# Selection focuses the camera on the clicked body.
+	var earth_idx := -1
+	for i in range(0, list.item_count):
+		if int(list.get_item_metadata(i)) == Mock.EARTH:
+			earth_idx = i
+	_check(earth_idx >= 0, "Earth present in the unfiltered list")
+	list.item_selected.emit(earth_idx)
+	var rig = sys.get("_camera_rig")
+	_check(rig.follow_id == Mock.EARTH, "catalog selection focuses the camera on Earth")
+	var info: Variant = ui.get("_catalog_info")
+	_check(info.text.find("Earth") >= 0, "browser info line names the focused body")
+
+	# Add-by-ID input validation (no backend needed for the syntax gates).
+	var id_edit: Variant = ui.get("_id_edit")
+	var add_btn: Variant = ui.get("_add_button")
+	var status: Variant = ui.get("_status_label")
+	id_edit.text = ""
+	add_btn.pressed.emit()
+	_check(status.text.find("Enter a Horizons ID") >= 0, "empty ID -> 'enter an ID' status")
+	id_edit.text = "abc"
+	add_btn.pressed.emit()
+	_check(status.text.find("integer") >= 0, "non-numeric ID -> 'integer' status")
+	_check(sys.backend_provider() == null, "validation gates run BEFORE any backend opt-in (D64 holds)")
+
+	# add_body_from_meta: the meta pipeline (name/kind/radius/color from the
+	# wire dict; nil radius clamps to MIN_RADIUS_UNITS).
+	var meta: Dictionary = {
+		"name": "Probe",
+		"kind": "spacecraft",
+		"radius_km": null, # Option<f64> nil (D39)
+		"color": {"r": 0.5, "g": 0.9, "b": 0.5},
+	}
+	_check(sys.add_body_from_meta(1234567, meta), "add_body_from_meta accepts a fresh external id")
+	var probe = sys.get_body_node(1234567)
+	_check(probe != null and probe.name == "Probe", "external body node named from meta")
+	var probe_label = sys.get_body_label(1234567)
+	_check(probe_label != null and probe_label.text == "Probe", "external label from meta")
+	_check(sys.layer_of_body(1234567) == "spacecraft", "meta kind 'spacecraft' -> spacecraft layer")
+	var pmesh: SphereMesh = probe.mesh
+	_check(pmesh.radius == 0.5, "nil radius_km -> clamped to MIN_RADIUS_UNITS (0.5)")
+	_check(not sys.add_body_from_meta(1234567, meta), "re-adding the same id is refused")
+	sys.set_layer_visible("spacecraft", false)
+	_check(not probe.visible, "runtime-added body honours its layer toggle")
+	sys.set_layer_visible("spacecraft", true)
+	_check(probe.visible, "layer restored for the runtime-added body")
+
+	# Public M8 API surface.
+	_check(sys.sim_jd() == Mock.J2000, "sim_jd() == J2000 (paused clock default)")
+	var body_ids = sys.body_ids()
+	_check(body_ids.size() == 14 and body_ids[body_ids.size() - 1] == 1234567,
+		"body_ids(): 13 catalog + 1 external, sorted")
+	_check(sys.has_body(Mock.MOON) and not sys.has_body(400), "has_body() tracks rendered ids")
+	_check(sys.layer_of_body(400) == "", "layer_of_body(unknown) == ''")
+
+	# Add-by-ID with a REAL backend session, when the extension is registered:
+	# the 400-trap must surface as 'not found' through the panel.
+	if ClassDB.class_exists("SolvisBackend"):
+		id_edit.text = "400"
+		add_btn.pressed.emit()
+		_check(status.text.find("not found") >= 0, "panel add(400): meta() rejects the asteroid id")
+	else:
+		id_edit.text = "400"
+		add_btn.pressed.emit()
+		_check(status.text.find("Backend unavailable") >= 0,
+			"panel add(400) without the extension: graceful 'backend unavailable'")
+
+# --- (d) backend mission-window flow (skipped without the extension) ----------
+
+func _test_backend_flow() -> void:
+	print("--- (d) backend mission-window flow (lazy opt-in, panel-driven fetch) ---")
+	if not ClassDB.class_exists("SolvisBackend"):
+		print("  SKIP  SolvisBackend not registered in this process (run the editor import pass, D9)")
+		_skip += 1
+		return
+	var scene_res = load("res://scenes/SolarSystem3D.tscn")
+	if scene_res == null:
+		_check(false, "SolarSystem3D.tscn loads")
+		return
+	var sys2 = scene_res.instantiate()
+	root.add_child(sys2)
+	await process_frame
+	if sys2.get_body_node(Mock.SUN) == null:
+		sys2.call("_ready")
+	await process_frame
+	if sys2.get_body_node(Mock.SUN) == null:
+		_check(false, "second scene instance builds")
+		return
+	var ui2 = sys2.get("_object_ui")
+
+	# Lazy session opt-in: created on first add-by-ID use, idempotent after.
+	var bp1 = sys2.ensure_backend_provider()
+	_check(bp1 != null, "ensure_backend_provider() constructs the session with the extension present")
+	var bp2 = sys2.ensure_backend_provider()
+	_check(bp1 == bp2 and sys2.backend_provider() == bp1, "ensure is idempotent; backend_provider() exposes the same session")
+
+	# Add-by-ID through the panel: meta() validation end to end.
+	var id_edit: Variant = ui2.get("_id_edit")
+	var add_btn: Variant = ui2.get("_add_button")
+	var status: Variant = ui2.get("_status_label")
+	id_edit.text = "400"
+	add_btn.pressed.emit()
+	_check(status.text.find("not found") >= 0, "panel add(400): the asteroid id is rejected by meta()")
+	id_edit.text = "301"
+	add_btn.pressed.emit()
+	_check(status.text.find("already rendered") >= 0,
+		"panel add(301): Moon is in the mock catalog -> 'already rendered'")
+	_check(sys2.has_body(Mock.MOON), "Moon stays rendered exactly once")
+
+	# Panel-driven mission-window Fetch with a DISK-CACHE-COVERED range
+	# (Earth window 2000-01-01..08 @1d = JD 2451544.5..2451551.5; the panel
+	# defaults to start = sim_jd() = J2000 = 2451545.0, days 6 -> t1 2451551.0,
+	# strictly inside the cached window -> the worker serves offline).
+	id_edit.text = "399"
+	var days_edit: Variant = ui2.get("_days_edit")
+	days_edit.text = "6"
+	var fetch_btn: Variant = ui2.get("_fetch_button")
+	fetch_btn.pressed.emit()
+	_check(status.text.find("Window requested") >= 0, "fetch submitted (non-blocking, D30)")
+	var pending = sys2.get("_pending_fetches")
+	_check(pending.size() >= 1, "scene tracks the in-flight job")
+
+	# Poll-to-settle: the scene drains poll_ready() every frame (_process).
+	var settled := false
+	for i in range(0, 240):
+		await process_frame
+		if sys2.get("_pending_fetches").is_empty():
+			settled = true
+			break
+	_check(settled, "mission-window job settled within the frame budget (disk-cache serve)")
+	_check(status.text.find("Window ready") >= 0, "status reports the window landed (offline cache serve)")
+
+	# On success the panel focuses the camera on the body.
+	var rig2 = sys2.get("_camera_rig")
+	_check(rig2.follow_id == Mock.EARTH, "camera focused on Earth after the window landed")
+	_check(status.text.find("camera following") >= 0, "status mentions the camera handoff")
+
+	# The state source switched: Earth now interpolates from the backend's
+	# cached window (Rust-side, D58) — measurably different from the mock
+	# Kepler approximation, and at a sane heliocentric distance.
+	var v_units: Vector3 = sys2.call("_state_units", 399)
+	var mst = Mock.state_at(399, Mock.J2000)
+	var mock_units := Vector3(float(mst[0]) / 100000.0, float(mst[1]) / 100000.0, float(mst[2]) / 100000.0)
+	_check((v_units - mock_units).length() > 10.0,
+		"scene state for Earth comes from the backend session (differs from mock Kepler)")
+	_check(v_units.length() > 1000.0 and v_units.length() < 2000.0,
+		"backend-served Earth sits at ~1500 units (~1.5e8 km, heliocentric)")

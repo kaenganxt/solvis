@@ -1,0 +1,43 @@
+[workspace]
+resolver = "2"
+members = [
+    "solvis-core",
+    "solvis-cli",
+    "solvis-gdext",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+authors = ["Solvis contributors"]
+license = "MIT"
+
+# ---------------------------------------------------------------------------
+# Shared dependency versions (managed here, referenced by members)
+# ---------------------------------------------------------------------------
+[workspace.dependencies]
+# Godot bindings. Pin exact: the crate is pre-1.0 and its codegen is tied to
+# the godot-bindings API data version. 0.5.6 ships prebuilt data up to 4.7;
+# we target 4.8 via `api-custom-json` + the dumps in backend/godot-api/.
+godot = { version = "0.5.6", features = ["api-custom-json"] }
+
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["std"] }
+thiserror = "1"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+tokio = { version = "1", features = ["rt", "macros", "net", "time"] }
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+clap = { version = "4", features = ["derive"] }
+
+# NOTE: `double-precision` is deliberately NOT enabled anywhere (see
+# backend/.cargo/config.toml). The Godot 4.8 runtime is single-precision.
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+opt-level = 3
+strip = "symbols"
+
+[profile.dev]
+opt-level = 1
+incremental = true

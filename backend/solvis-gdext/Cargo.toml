@@ -1,0 +1,24 @@
+[package]
+name = "solvis-gdext"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+description = "Godot GDExtension adapter for Solvis. Thin layer exposing solvis-core to Godot 4.8."
+
+[lib]
+name = "solvis"
+crate-type = ["cdylib"]
+path = "src/lib.rs"
+
+[dependencies]
+# Pin exact; the `api-custom-json` feature (set in backend/.cargo/config.toml
+# via GDRUST_GODOT_API_JSON / GDRUST_GODOT_INTERFACE_JSON) targets Godot 4.8.
+# `double-precision` is deliberately NOT enabled (Godot 4.8 runtime is f32).
+godot = { workspace = true }
+# Async runtime for the worker thread's Horizons fetches (D30: a dedicated
+# std::thread hosts its own current-thread tokio runtime; the main thread
+# never blocks on I/O and worker code never touches the Godot API).
+tokio = { workspace = true }
+# Core logic crate with the network/clock/fs features the adapter needs.
+solvis-core = { path = "../solvis-core", features = ["net", "clock", "fs"] }

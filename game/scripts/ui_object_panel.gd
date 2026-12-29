@@ -1,0 +1,303 @@
+extends CanvasLayer
+class_name UiObjectPanel
+## M8 object-management HUD (PLAN.md §7 "UI panels", §8 milestone M8): a
+## CanvasLayer companion to ui_time_panel.gd / ui_camera_panel.gd (same
+## pattern — the scene is injected as an untyped var BEFORE add_child; the
+## harness reaches the widgets through the `_`-prefixed members). Sections:
+##
+##   - layer toggles    planets / moons / spacecraft CheckBoxes (all default
+##                      ON — the M5/M7 visual baseline; §7 "planets
+##                      default-on; moons; spacecraft"). Hiding a layer hides
+##                      its bodies, labels AND orbit lines (scene
+##                      set_layer_visible).
+##   - catalog browser  search LineEdit + ItemList built from the scene
+##                      provider's catalog_view(); clicking an item focuses
+##                      the camera on that body (scene.focus_body).
+##   - add by ID        LineEdit + Add button. Validation goes through the
+##                      backend session's meta(id) `found` flag — this is the
+##                      §7 "backend-validated" check that catches the 400-is-
+##                      an-asteroid trap (and Moon-is-301, not 400). The
+##                      backend session is created LAZILY here (D49/D64:
+##                      SolvisBackend.new() spawns the Horizons worker, so
+##                      the scene never constructs it implicitly). With the
+##                      extension absent the panel reports "backend
+##                      unavailable" instead of crashing.
+##   - mission window   start-JD + days LineEdits + step OptionButton
+##                      ("1d"/"1h"/"10m" — the backend StepPolicy ladder) +
+##                      Fetch button. Submits a non-blocking request_window
+##                      through the scene (which tracks + polls it every
+##                      frame, D30) and listens for `mission_finished`: on
+##                      success the camera focuses the new body, whose state
+##                      then interpolates from the cached window (Rust-side,
+##                      D58 — GDScript never interpolates).
+##
+## Sync discipline (D56): the checkboxes are the source of truth (user click
+## -> handler -> scene); nothing writes back into them, so no
+## set_pressed_no_signal() needed here. The catalog list is rebuilt on search
+## changes (clear + re-add) — no feedback loop either.
+
+## Set by the owner (SolarSystem3D) BEFORE add_child — _ready() builds against it.
+var scene # untyped: dynamic dispatch (SolarSystem3D instance)
+
+var _root: VBoxContainer
+var _planets_check: CheckBox
+var _moons_check: CheckBox
+var _spacecraft_check: CheckBox
+var _search_edit: LineEdit
+var _catalog_list: ItemList
+var _catalog_info: Label
+var _id_edit: LineEdit
+var _add_button: Button
+var _start_edit: LineEdit
+var _days_edit: LineEdit
+var _step_button: OptionButton
+var _fetch_button: Button
+var _status_label: Label
+
+func _ready() -> void:
+	if scene == null:
+		print("UiObjectPanel: no scene attached — panel not built")
+		return
+	_build()
+	# Anchor bottom-right (the time panel owns top-left, the camera panel
+	# bottom-left; viewport size is known only once the tree is up).
+	_root.position = Vector2(get_viewport().size.x - 300.0, get_viewport().size.y - 380.0)
+	_populate_catalog("")
+	_status_label.text = "Pick layers, browse the catalog, or add a body by Horizons ID."
+	# Fetch outcomes arrive as scene signals (poll-driven, D30 — no worker
+	# signals exist: the backend's Gd<T> is !Send).
+	scene.mission_finished.connect(_on_mission_finished)
+
+func _build() -> void:
+	_root = VBoxContainer.new()
+	_root.name = "ObjectControls"
+	add_child(_root)
+
+	# --- layer toggles -------------------------------------------------------
+	var toggles := HBoxContainer.new()
+	toggles.name = "LayerToggles"
+	_root.add_child(toggles)
+
+	# CheckBox is a Button subclass with toggle_mode DEFAULTING TO TRUE (4.8
+	# docs, class_checkbox.rst property table) — but button_pressed starts
+	# FALSE, and §7 wants every layer ON by default: pin the state BEFORE
+	# connecting (a set after connect would fire toggled — D56).
+	_planets_check = CheckBox.new()
+	_planets_check.name = "PlanetsCheck"
+	_planets_check.text = "Planets"
+	_planets_check.button_pressed = true
+	_planets_check.toggled.connect(_on_planets_toggled)
+	toggles.add_child(_planets_check)
+
+	_moons_check = CheckBox.new()
+	_moons_check.name = "MoonsCheck"
+	_moons_check.text = "Moons"
+	_moons_check.button_pressed = true
+	_moons_check.toggled.connect(_on_moons_toggled)
+	toggles.add_child(_moons_check)
+
+	_spacecraft_check = CheckBox.new()
+	_spacecraft_check.name = "SpacecraftCheck"
+	_spacecraft_check.text = "Spacecraft"
+	_spacecraft_check.button_pressed = true
+	_spacecraft_check.toggled.connect(_on_spacecraft_toggled)
+	toggles.add_child(_spacecraft_check)
+
+	# --- catalog browser -----------------------------------------------------
+	_search_edit = LineEdit.new()
+	_search_edit.name = "SearchEdit"
+	_search_edit.placeholder_text = "Filter catalog (name or id)…"
+	_search_edit.text_changed.connect(_on_search_changed)
+	_root.add_child(_search_edit)
+
+	_catalog_list = ItemList.new()
+	_catalog_list.name = "CatalogList"
+	_catalog_list.custom_minimum_size = Vector2(240.0, 130.0)
+	_catalog_list.item_selected.connect(_on_catalog_selected)
+	_root.add_child(_catalog_list)
+
+	_catalog_info = Label.new()
+	_catalog_info.name = "CatalogInfo"
+	_catalog_info.text = "Click an entry to focus the camera on it."
+	_root.add_child(_catalog_info)
+
+	# --- add by ID -----------------------------------------------------------
+	var add_row := HBoxContainer.new()
+	add_row.name = "AddRow"
+	_root.add_child(add_row)
+
+	_id_edit = LineEdit.new()
+	_id_edit.name = "IdEdit"
+	_id_edit.placeholder_text = "Horizons ID (e.g. 301 = Moon)"
+	add_row.add_child(_id_edit)
+
+	_add_button = Button.new()
+	_add_button.name = "AddButton"
+	_add_button.text = "Add"
+	_add_button.pressed.connect(_on_add_pressed)
+	add_row.add_child(_add_button)
+
+	# --- mission window ------------------------------------------------------
+	var window_row := HBoxContainer.new()
+	window_row.name = "WindowRow"
+	_root.add_child(window_row)
+
+	_start_edit = LineEdit.new()
+	_start_edit.name = "StartEdit"
+	_start_edit.placeholder_text = "Start JD (blank = now)"
+	window_row.add_child(_start_edit)
+
+	_days_edit = LineEdit.new()
+	_days_edit.name = "DaysEdit"
+	_days_edit.placeholder_text = "Days (blank = 7)"
+	window_row.add_child(_days_edit)
+
+	# Step presets: the backend StepPolicy ladder strings (D30). OptionButton
+	# `selected` starts at -1 — pin item 0 ("1d") so item_text() is always safe.
+	# (4.8 docs: the accessor is the `selected` PROPERTY — there is no
+	# get_selected_index() method; probe-recorded.)
+	_step_button = OptionButton.new()
+	_step_button.name = "StepButton"
+	_step_button.add_item("1d")
+	_step_button.add_item("1h")
+	_step_button.add_item("10m")
+	_step_button.selected = 0
+	window_row.add_child(_step_button)
+
+	_fetch_button = Button.new()
+	_fetch_button.name = "FetchButton"
+	_fetch_button.text = "Fetch"
+	_fetch_button.pressed.connect(_on_fetch_pressed)
+	window_row.add_child(_fetch_button)
+
+	_status_label = Label.new()
+	_status_label.name = "StatusLabel"
+	_root.add_child(_status_label)
+
+# --- layer toggles -------------------------------------------------------------
+
+func _on_planets_toggled(on: bool) -> void:
+	scene.set_layer_visible("planets", on) # untyped -> dynamic dispatch
+
+func _on_moons_toggled(on: bool) -> void:
+	scene.set_layer_visible("moons", on)
+
+func _on_spacecraft_toggled(on: bool) -> void:
+	scene.set_layer_visible("spacecraft", on)
+
+# --- catalog browser -------------------------------------------------------------
+
+func _on_search_changed(text: String) -> void:
+	# Uses the SIGNAL ARGUMENT, not _search_edit.text: in this build
+	# text_changed does NOT fire on programmatic text sets (probe,
+	# 2026-12-29 — unlike Range.value_changed/Button.toggled, which DO
+	# fire; D56 quirk class). On user input the argument IS the widget
+	# text, so behaviour is identical; taking it as a parameter also lets
+	# harnesses drive this path directly via call().
+	_populate_catalog(text.strip_edges())
+
+func _populate_catalog(filter: String) -> void:
+	_catalog_list.clear()
+	var entries: Array = scene.catalog_entries()
+	var needle := filter.to_lower()
+	for e in entries:
+		var d: Dictionary = e
+		var name := String(d["name"])
+		var id := int(d["id"])
+		if needle != "" and not name.to_lower().contains(needle) and not str(id).contains(needle):
+			continue
+		_catalog_list.add_item("%s — %s" % [name, String(d["kind"])])
+		# Metadata rides along: the selection handler needs the id.
+		_catalog_list.set_item_metadata(_catalog_list.item_count - 1, id)
+
+func _on_catalog_selected(index: int) -> void:
+	var id: int = int(_catalog_list.get_item_metadata(index))
+	scene.focus_body(id)
+	_catalog_info.text = "Focused %s (id %d)." % [_display_name(id), id]
+
+func _display_name(id: int) -> String:
+	for e in scene.catalog_entries():
+		var d: Dictionary = e
+		if int(d["id"]) == id:
+			return String(d["name"])
+	return "ID %d" % id
+
+# --- add by ID -------------------------------------------------------------------
+
+func _on_add_pressed() -> void:
+	var text := _id_edit.text.strip_edges()
+	if text == "":
+		_status_label.text = "Enter a Horizons ID first."
+		return
+	if not text.is_valid_int(): # String.is_valid_int (4.8 docs)
+		_status_label.text = "ID must be an integer (got '%s')." % text
+		return
+	var id := int(text)
+	# Lazy backend session (D49/D64): null when the extension is not
+	# registered — report, never crash.
+	var bp = scene.ensure_backend_provider()
+	if bp == null:
+		_status_label.text = "Backend unavailable — add-by-ID needs the SolvisBackend extension (mock-first, D49)."
+		return
+	# meta() is a synchronous catalog lookup (D34): the `found` flag is the
+	# §7 validation that catches e.g. 400 = asteroid Ducrosa (not Earth) and
+	# reminds that the Moon is 301.
+	var m: Dictionary = bp.meta(id)
+	if not bool(m["found"]):
+		_status_label.text = "ID %d not found in the backend catalog." % id
+		return
+	# Wire shape into the scene: {name, kind, radius_km, color: {r,g,b}}.
+	# radius_km may be nil (Option<f64>, D39) — the scene clamps nil to 0.
+	var meta: Dictionary = {
+		"name": String(m["name"]),
+		"kind": String(m["kind"]),
+		"radius_km": m["radius_km"],
+		"color": m["color"],
+	}
+	if not scene.add_body_from_meta(id, meta):
+		_status_label.text = "ID %d (%s) is already rendered." % [id, String(m["name"])]
+		return
+	_status_label.text = "Added %s (id %d, %s) — request a mission window to animate it." % [String(m["name"]), id, String(m["kind"])]
+
+# --- mission window ----------------------------------------------------------------
+
+func _on_fetch_pressed() -> void:
+	var text := _id_edit.text.strip_edges()
+	if text == "" or not text.is_valid_int():
+		_status_label.text = "Enter a valid Horizons ID first."
+		return
+	var id := int(text)
+	if not scene.has_body(id):
+		_status_label.text = "Add ID %d before fetching its mission window." % id
+		return
+	# Explicit annotations: `:=` cannot infer through the untyped scene's
+	# Variant returns in this build (recorded quirk).
+	var t0: float = scene.sim_jd()
+	var start_text := _start_edit.text.strip_edges()
+	if start_text != "":
+		if not start_text.is_valid_float():
+			_status_label.text = "Start must be a Julian Date (number)."
+			return
+		t0 = float(start_text)
+	var days := 7.0
+	var days_text := _days_edit.text.strip_edges()
+	if days_text != "":
+		if not days_text.is_valid_float() or float(days_text) <= 0.0:
+			_status_label.text = "Days must be a positive number."
+			return
+		days = float(days_text)
+	var step: String = _step_button.get_item_text(_step_button.selected)
+	var n: int = scene.request_mission_window(id, t0, t0 + days, step)
+	if n == 0:
+		_status_label.text = "Fetch not submitted — the backend worker is not running."
+		return
+	_status_label.text = "Window requested for ID %d: JD %.1f + %.1f d @ %s — waiting for the worker…" % [id, t0, days, step]
+
+func _on_mission_finished(id: int, ok: bool, message: String) -> void:
+	if ok:
+		# The window is cached in the backend session — state_at() now serves
+		# interpolated states (D58); land the camera on the new body.
+		scene.focus_body(id)
+		_status_label.text = "Window ready for ID %d — camera following. (%s)" % [id, message]
+	else:
+		_status_label.text = "Fetch failed for ID %d: %s" % [id, message]

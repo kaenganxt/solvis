@@ -1,0 +1,8 @@
+; Engine configuration file.
+config_version=5
+
+[application]
+
+config/name="Solvis"
+run/main_scene="res://scenes/SolarSystem3D.tscn"
+config/features=PackedStringArray("4.8")

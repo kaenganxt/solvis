@@ -1,0 +1,17 @@
+[package]
+name = "solvis-cli"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+description = "Command-line harness for Solvis: fetch Horizons data and exercise the core without launching Godot."
+
+[[bin]]
+name = "solvis-cli"
+path = "src/main.rs"
+
+[dependencies]
+solvis-core = { path = "../solvis-core", features = ["net", "clock", "fs"] }
+clap.workspace = true
+serde_json.workspace = true
+tokio = { workspace = true, features = ["rt", "macros"] }

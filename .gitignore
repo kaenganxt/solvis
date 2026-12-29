@@ -1,0 +1,14 @@
+# Rust build artifacts
+backend/target/
+
+# Godot editor/cache directory (regenerated on editor open)
+game/.godot/
+
+# Local Godot 4.8 documentation reference — untracked (459 MB).
+# See AGENTS.md §3 (W1); restore on a fresh checkout with:
+#   git clone -b 4.8 https://github.com/godotengine/godot-docs godot-docs
+godot-docs/
+
+# Editor/OS cruft
+*.swp
+.DS_Store

@@ -1,0 +1,22 @@
+# Reproducible godot-rust build configuration for Solvis.
+#
+# The godot-rust `godot` crate (0.5.6) is pinned to prebuilt API data up to
+# Godot 4.7. The target runtime is Godot **4.8**, so we use the
+# `api-custom-json` feature of the `godot` crate and point it at the 4.8 API
+# dumps stored in `backend/godot-api/` (dumped from the local 4.8 editor build
+# with `godot --dump-extension-api` / `--dump-gdextension-interface`).
+#
+# `relative = true` resolves these paths against the directory that contains
+# this `.cargo` folder (i.e. `backend/`), so `cargo build` works from any CWD.
+#
+# NOTE: Do NOT enable the `double-precision` feature. The Godot 4.8 runtime
+# binary is single-precision; enabling it triggers a fatal Variant-layout
+# self-check panic in godot-core at load time. (Verified on 2026-12-28.)
+
+[env]
+GDRUST_GODOT_API_JSON = { value = "godot-api/extension_api.json", relative = true }
+GDRUST_GODOT_INTERFACE_JSON = { value = "godot-api/gdextension_interface.json", relative = true }
+
+[build]
+# Keep debug builds fast during development; release profile tuned for shipping.
+incremental = true

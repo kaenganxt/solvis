@@ -1,0 +1,239 @@
+# AGENTS.md — Solvis
+
+Operational guide for anyone (agent or human) working in this repository.
+
+**Document ownership** — the two documents divide the knowledge base; neither
+duplicates the other:
+
+| Content | Lives in |
+|---|---|
+| Goal, decisions (D1–D67), Horizons API reconnaissance, architecture, milestones & completion state, changelog, open items | `PLAN.md` |
+| Working rules (W1–W3), Godot 4.8 engine quirks, hard constraints, build & verification commands | **this file** |
+
+When you discover a new engine quirk → record it in §4 below (add a PLAN.md §10
+changelog line only if it changed milestone behaviour). When you make a new design
+decision → add a row to the PLAN.md §2 table (next free `D` number).
+
+## 1. Project in one paragraph
+
+Solar system visualization: **Godot 4.8** (GDScript — rendering, time, camera, UI)
++ a **Rust backend** compiled as a GDExtension (`libsolvis.so`), streaming real
+trajectory data from the NASA JPL Horizons API. The scene runs by default on a
+mock ephemeris (analytic Kepler orbits, J2000 elements); live data is opt-in per
+object. Details: PLAN.md §1 (goal), §2 (decisions), §3 (API findings),
+§4 (architecture), §6 (GDExtension API), §7 (Godot-side design).
+
+## 2. Repository map
+
+```
+solvis/
+├── backend/           Rust workspace (solvis-core / solvis-gdext / solvis-cli)
+│   ├── .cargo/config.toml   godot-rust env wiring → vendored 4.8 API dumps
+│   ├── godot-api/           extension_api.json + gdextension_interface.json
+│   └── target/              build artifacts (untracked)
+├── game/              Godot 4.8 project
+│   ├── scenes/        SolarSystem3D.tscn, CameraRig.tscn
+│   ├── scripts/       app code only (D59)
+│   ├── tests/         m5/m6/m7/m8_check.gd + render_smoke.gd (the gates)
+│   ├── probes/        bg_probe.gd, light_probe.gd (kept diagnostics)
+│   ├── assets/        textures/ (SVS set pending — M10)
+│   └── shaders/       empty until M10
+├── godot-docs/        local Godot 4.8 docs reference (untracked, 459 MB)
+├── scripts/           empty placeholder (unused)
+└── PLAN.md / AGENTS.md / README.md / .gitignore
+```
+
+Annotated file-level tree: PLAN.md §5.
+
+## 3. Working rules (W1–W3)
+
+| # | Rule | Details |
+|---|------|---------|
+| W1 | **Look up the Godot API — don't guess** | The Godot documentation is cloned at **`godot-docs/`** (git branch **4.8** — an exact match for this engine). Before using any Godot class, method or property you are not certain about, read the local class reference: `godot-docs/classes/class_<name>.rst` — 1113 files auto-generated from the 4.8 engine sources, filenames lower-cased with underscores stripped (`OmniLight3D` → `class_omnilight3d.rst`, `StandardMaterial3D` → `class_standardmaterial3d.rst`). Workflow guides live under `godot-docs/tutorials/`. This rule exists because M5 had to guess API structures from memory/older versions, and guessing is expensive in this build (see §4 + D52). |
+| W2 | Cross-check exact names against the build dump | `backend/godot-api/extension_api.json` (vendored 4.8 dump) is authoritative for which properties/enums **exist** in this build — but it carries names/types only, no defaults or semantics; use `godot-docs` for those. |
+| W3 | Runtime beats docs when they disagree | This build deviates from documented 4.8 behaviour in ways the docs cannot show (§4 catalogue; D52). When docs and observed behaviour conflict, the runtime is right: verify empirically with a small probe script (precedents: `game/probes/light_probe.gd`, `game/probes/bg_probe.gd`; run pattern in §6) and record the quirk here in §4. |
+
+`godot-docs/` is **untracked** (459 MB). If it is missing on a fresh checkout,
+restore it with:
+`git clone -b 4.8 https://github.com/godotengine/godot-docs godot-docs`
+
+## 4. Godot 4.8 quirks (this build — probe-verified)
+
+Consolidated catalogue of every known deviation between this Godot 4.8 Arch build
+(`4.8.stable.arch_linux.6b1d9928d`) and upstream documentation/older versions.
+Every entry was found by probing (W3) and cost real debugging cycles — check
+here before writing GDScript against "what the docs say".
+
+### GDScript parser & language
+
+- `for _ in N` is **rejected** — `_` is not a loop-variable name; use a real name.
+- `deg2rad()` does not exist → **`deg_to_rad()`**.
+- `%e` / `%.3e` are **parse errors** — only `%f` / `%.3f` / `%d` / `%s`.
+- `String.strip()` **does not exist** (removed after deprecation) → `strip_edges()`.
+- `@div` / `@mod` Euclidean operators are **parse errors**; int `/` truncates toward
+  zero and `%` takes the dividend's sign (C-style, same as Rust's `i64`) — hand-roll
+  `ediv`/`emod` when Euclidean semantics are needed.
+- **Any method call** (`.normalized()` etc.) is not a constant expression in a
+  `const` initializer — bake pre-computed literals.
+- `:=` **cannot infer** through Variant/Dictionary access or untyped members
+  (`_provider.date_to_jd(…)` → Variant). Spell the type
+  (`var x: PackedFloat64Array = …`) or use untyped `var x =`.
+- Value types (`Vector3` etc.) have **no `.new()`** — bare constructor syntax.
+- `BaseMaterial3D` is **abstract** — instantiate `StandardMaterial3D`.
+- `Basis.from_euler(Vector3(pitch, yaw, 0))` default order 2 = intrinsic **YXZ**
+  (yaw +90° → forward `(-1,0,0)`; FPS convention — mouse look subtracts both deltas).
+
+### Control & signal behaviour
+
+- `Range.value_changed` and `Button.toggled` **do** fire on programmatic sets —
+  sync widgets with `set_value_no_signal()` / `set_pressed_no_signal()` (D56).
+- `LineEdit.text_changed` does **not** fire on programmatic `text` assignment —
+  handlers must consume the **signal argument**; harnesses drive it via `ui.call()` (D67).
+- `CheckBox.toggle_mode` defaults to `true` but `button_pressed` starts **FALSE** —
+  a default-on widget must be pinned before wiring its signal (D67).
+- `OptionButton` has **no `get_selected_index()`** and no `item_text()` — the
+  accessor is the **`selected` property**; the text getter is `get_item_text()`.
+  `item_selected` carries the **index** (D56).
+- `HSlider` / `Range` has **no `disabled`** property (only `BaseButton` does) —
+  `Slider.editable` (`false` = value changeable only via code) is the Range-family
+  user-lock switch.
+- `Label3D.billboard` / `BaseMaterial3D.billboard_mode` are **int enums**
+  (0=Disabled, 1=Enabled, 2=Y-Billboard) with **no named constants**.
+
+### 3D & rendering deviations
+
+- Shaded materials receive **zero light contribution** under *every* `OmniLight3D`
+  configuration tested (energy 2–50, range 0/100/5000, attenuation 0/1, sphere
+  distance 50–1000 units), while UNSHADED and emission render fine — planets
+  therefore render their palette albedo **UNSHADED**; `SunLight` is kept as the
+  semantic "the Sun emits light" anchor (D52).
+- The default viewport clear is **grey** (rgb 0.302), not black.
+- `Environment.background_mode` enum order differs from upstream: **`BG_COLOR` = 1**
+  here, and `BG_CLEAR_COLOR(0)` ignores `background_color` — a `WorldEnvironment`
+  with mode 1 + black color gives true space black (D52).
+- `OmniLight3D` uses **`light_energy`** (not `energy`).
+- **`MeshLine3D` does not exist** — orbit lines are `ImmediateMesh`
+  `PRIMITIVE_LINE_STRIP` (D46).
+- `ImmediateMesh` has **`clear_surfaces()`** (not `clear()`); re-adding surfaces
+  appends a second one — rebuild in place.
+- `Node3D.look_at` **fails** when position == target or the direction is parallel
+  to up — guard both (`camera_rig.gd::_aim_at_body` is the precedent).
+- Headless runs use Godot's **dummy** rendering driver — they never rasterize a
+  pixel and are blind to visual bugs; use the render-smoke harness (§6) for those.
+
+### Input & headless runtime
+
+- `Input.mouse_mode` **setter is a no-op headless** (reads back VISIBLE/0) —
+  never gate on it in harnesses.
+- `InputEventMouseMotion.relative` is a **Vector2**.
+- This build has **no `OS.get_ticks_msec()`** — use `Time.get_ticks_msec()`.
+- `Engine.get_frames_drawn()` stays **0** headless (no rendering) — wall-clock
+  timeouts are required, not frame counts.
+
+## 5. Hard constraints (never violate)
+
+Short form with references; the full rationale lives in PLAN.md (§2 decisions,
+§3 Horizons API reconnaissance).
+
+1. **Never enable the `double-precision` godot-rust feature** (D5) — the 4.8 Arch
+   runtime is single-precision; enabling it triggers a fatal Variant-layout
+   self-check panic at load time.
+2. **Exactly one exported symbol** — `gdext_rust_init` (D7); classes register
+   inside init via `classdb_register_extension_class2`.
+3. **No Godot API off the main thread; no cross-thread signal emission** (D30) —
+   the Horizons worker is a plain `std::thread` with its own tokio
+   current-thread runtime (`Gd<T>` is `!Send`; `task::spawn`/`spawn_local` panic
+   off the main thread). Completions are *polled* via `poll_ready()`, drained
+   main-thread only, every frame.
+4. **The backend session is never auto-selected, never preloaded** (D65) —
+   `SolvisBackend.new()` spawns the Horizons worker eagerly. Materialise it only
+   on user opt-in (`scene.ensure_backend_provider()`), via runtime `load()` behind
+   a `ClassDB.class_exists("SolvisBackend")` guard (D57). No bare `SolvisBackend`
+   identifier in any script that must parse without the extension registered.
+5. **Scene code talks only to the injected ephemeris provider** (D64) —
+   `solar_system.gd` holds zero `Mock.*`/`SolvisBackend` references; the mock
+   provider is the default (D49 mock-first).
+6. **Rust owns time conversions and interpolation** (D57/D58) — calendar/unix/JD
+   conversions exist only as static `#[func]`s on `SolvisBackend` (`date_to_jd`,
+   `jd_to_date`, `unix_to_jd`, `jd_to_unix`, `jd_to_datetime`), and Lagrange
+   interpolation only in `solvis-core/src/interp.rs` + `cargo test`. No GDScript
+   ports of either.
+7. **Horizons API traps are load-bearing** (PLAN.md §3) — Moon=**301** (bare
+   `400` is asteroid *Ducrosa*), heliocentric needs `CENTER=@10` (bare `10` is the
+   Caussols observatory site), the window param is `STOP_TIME` (not `END_TIME`),
+   the VECTORS CSV is a compact 11-column layout, and `OBJ_DATA` physical data
+   lives in the narrative text. Never trust hardcoded IDs: catalog-driven +
+   `Target body name` validation.
+8. **`solvis-core` stays WASM-safe** (D4) — `net`/`clock`/`fs` behind features,
+   no regex in core parsers; verify with the wasm check in §6.
+9. **Directory discipline** (D59) — `game/scripts/` = app code only;
+   `game/tests/` = the verification gates; `game/probes/` = kept diagnostics.
+   UI panels are code-built `CanvasLayer` HUDs (no scene files for them).
+
+## 6. Build & verification
+
+### Build the backend
+
+```sh
+cd backend
+cargo build -p solvis-gdext     # debug .so → backend/target/debug/libsolvis.so
+```
+
+The `.cargo/config.toml` env wiring points godot-rust at the vendored 4.8 API
+dumps automatically (D6). `game/solvis.gdextension` loads the library via
+`res://`-relative paths with both `linux.debug.x86_64` and `linux.release.x86_64`
+keys (D9 recipe; both currently point at the debug build).
+
+### Frontend gates (run after any change under `game/` or `backend/`)
+
+```sh
+# 0. Editor import pass — REQUIRED before headless runs after adding/removing
+#    files under game/ (registers the extension; D9):
+godot --headless --editor --path game --quit
+
+# 1. Headless structural gates (exit 0 = every check passed)
+timeout 60  godot --headless --path game --script res://tests/m5_check.gd  # rendering/math structure
+timeout 60  godot --headless --path game --script res://tests/m6_check.gd  # time system + UI
+timeout 60  godot --headless --path game --script res://tests/m7_check.gd  # camera rig
+timeout 180 godot --headless --path game --script res://tests/m8_check.gd  # object panel + providers
+```
+
+### Visual gate (real rasterization — Xvfb + Mesa llvmpipe, no GPU needed)
+
+```sh
+LIBGL_ALWAYS_SOFTWARE=1 xvfb-run -a -s "-screen 0 1600x900x24" \
+  godot --path game --display-driver x11 --rendering-driver opengl3 \
+  --script res://tests/render_smoke.gd
+```
+
+Captures three viewports to `/tmp/opencode/solvis-render/*.png`; exit 0 = all
+frames rasterized. Inspect by eye — automated pixel assertions are deliberately
+light ("looks right" is a human judgement). Requires `xorg-server-xvfb` (llvmpipe
+comes from `mesa`/`libgl`). The same invocation pattern runs the kept probes:
+`--script res://probes/light_probe.gd` / `--script res://probes/bg_probe.gd`.
+
+### Rust gates
+
+```sh
+cd backend
+cargo test --workspace                                       # unit + fixture tests
+cargo clippy --workspace --all-targets -D warnings           # zero warnings is the standing bar
+cargo check -p solvis-core --target wasm32-unknown-unknown   # WASM-safety (D4; default features)
+cargo run -p solvis-cli -- --help                            # backend pipeline w/o Godot
+                                                             # (fetch / obj / catalog / window)
+```
+
+Offline tests use the recorded fixtures in `backend/solvis-core/fixtures/`
+(byte-exact live responses); the `net`/`clock`/`fs` features gate the live paths.
+
+## 7. Definition of done (per change / milestone)
+
+The standing gate set every milestone in PLAN.md §8 was closed with:
+
+1. Editor import pass: **0 errors**.
+2. All `m*_check.gd` gates: **exit 0**.
+3. `render_smoke.gd`: **RENDER OK** (all frames, verified by eye).
+4. `cargo build -p solvis-gdext`: **zero warnings**; `solvis-core` tests green;
+   clippy clean; wasm check clean when core changed.
+5. Record the outcome: PLAN.md §8 milestone state + §10 changelog line; new
+   decisions → PLAN.md §2 table; new engine quirks → §4 here.

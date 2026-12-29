@@ -1,0 +1,435 @@
+extends SceneTree
+## M7 headless verification harness (PLAN.md §8 "Camera rig"): structure,
+## follow/free modes, spring smoothing, animated focus transitions, the camera
+## HUD panel, and scale handling at the extremes — all pure logic/structure,
+## no pixels (render_smoke.gd covers the visual side of the rig).
+##
+##   (a) CameraRig.tscn structure: rig + follow "Camera" + "FreeCamera"
+##       (Camera3D, fov 60 / near 0.05 / far 200 000), follow camera current
+##       at startup; the scene binds its `_state_units` as the rig's body
+##       provider (rig.body_position == scene._state_units).
+##   (b) Standalone rig (fake provider): follow-snap lands the camera exactly
+##       on body + view_dir*distance; the critically damped spring converges
+##       onto a target that MOVES (body drift with the sim clock).
+##   (c) Animated focus transitions: smoothstep approach is monotonic, lands
+##       on the target, then hands the camera to the spring.
+##   (d) Free camera: mode switch flips `current` with position/orientation
+##       continuity; move_free glides along the camera basis; apply_look
+##       rotates yaw/pitch (pitch clamped at ±89°); ESC hands control back.
+##       (Mouse-look gating is capture-only; headless mouse_mode is a no-op —
+##       probe-verified — so capture state is printed, not asserted.)
+##   (e) SolarSystem3D integration: rig + CameraUI children; opening framing
+##       (0, 600, 1290) parked and FRAME-STABLE; focus_body(Earth) collapses
+##       Earth to local ~0 and onto the camera (the m5 invariant, now through
+##       the rig); orbit meshes survive camera moves (translate, not rebuild);
+##       camera_moved re-anchors bodies + orbit-line offsets; panel wiring
+##       (mode toggle, distance slider, target readout, no-signal sync).
+##   (f) Scale at extremes: distance clamps [0, 10 000 u]; focus/zoom snap on
+##       ALL 13 catalog bodies; far plane covers 2× the Pluto-range geometry;
+##       camera parked at Pluto at max zoom keeps every body local position
+##       finite and float32-sane (< 1e6 units).
+##
+## Run:  timeout 60 godot --headless --path game --script res://tests/m7_check.gd
+## Exit code 0 = every check passed.
+##
+## Scene/rig internals are reached through plain (untyped) vars — same
+## convention as m5_check/m6_check (the global-script-class cache is empty
+## for headless runs).
+
+const Mock := preload("res://scripts/mock_ephemeris.gd")
+
+var _pass := 0
+var _fail := 0
+var _skip := 0
+
+func _initialize() -> void:
+	print("=== M7 headless verification ===")
+
+	# (a) rig structure + scene provider binding.
+	await _test_rig_structure()
+
+	# (b)-(d) standalone rig: spring / transitions / free camera.
+	var rig_scene = load("res://scenes/CameraRig.tscn")
+	if rig_scene == null:
+		_check(false, "CameraRig.tscn loads")
+		_finish()
+		return
+	var fake := _FakeBodies.new()
+	var rig = rig_scene.instantiate() # untyped: dynamic calls below (rig methods)
+	root.add_child(rig)
+	await process_frame
+	if rig.get("_camera") == null:
+		rig.call("_ready") # fallback: build manually if _ready() didn't fire
+	rig.bind_body_provider(Callable(fake, "pos"))
+	_test_spring(rig, fake)
+	_test_transition(rig, fake)
+	_test_free_camera(rig)
+
+	# (e) scene integration.
+	await _test_scene_integration()
+
+	# (f) scale at extremes (reuses the scene instance from (e), last).
+	_test_extremes()
+
+	_finish()
+
+func _finish() -> void:
+	print("")
+	print("M7 result: %d passed, %d failed, %d skipped" % [_pass, _fail, _skip])
+	if _fail == 0:
+		print("ALL CHECKS PASSED")
+		quit(0)
+	else:
+		print("FAILURES PRESENT")
+		quit(1)
+
+# --- assertion helper ---------------------------------------------------------
+
+func _check(cond: bool, msg: String) -> void:
+	if cond:
+		_pass += 1
+		print("  PASS  ", msg)
+	else:
+		_fail += 1
+		print("  FAIL  ", msg)
+
+# --- fake body provider for the standalone rig -----------------------------------
+
+class _FakeBodies:
+	var _pos := {}
+	func set_pos(id: int, p: Vector3) -> void:
+		_pos[id] = p
+	func pos(id: int) -> Vector3:
+		return _pos.get(id, Vector3.ZERO)
+
+# --- (a) rig structure ------------------------------------------------------------
+
+func _test_rig_structure() -> void:
+	print("--- (a) CameraRig.tscn structure + scene provider ---")
+	var scene = load("res://scenes/SolarSystem3D.tscn")
+	_check(scene != null, "SolarSystem3D.tscn loads")
+	if scene == null:
+		return
+	var sys = scene.instantiate()
+	root.add_child(sys)
+	await process_frame
+	if sys.get_body_node(Mock.SUN) == null:
+		sys.call("_ready") # fallback: build manually if _ready() didn't fire
+	if sys.get_body_node(Mock.SUN) == null:
+		_check(false, "scene built (body nodes present)")
+		return
+	_check(true, "scene built (body nodes present)")
+
+	var rig = sys.get_node_or_null("CameraRig")
+	_check(rig != null, "CameraRig child present")
+	if rig == null:
+		return
+	var cam = rig.get_node_or_null("Camera")
+	var free_cam = rig.get_node_or_null("FreeCamera")
+	_check(cam is Camera3D and free_cam is Camera3D, "rig owns Camera + FreeCamera (Camera3D)")
+	if cam is Camera3D:
+		_check(absf(cam.fov - 60.0) < 1e-6 and absf(cam.near - 0.05) < 1e-9
+			and cam.far >= 150000.0,
+			"follow camera perspective fov 60 / near 0.05 / far %s" % str(cam.far))
+	if free_cam is Camera3D:
+		_check(absf(free_cam.fov - 60.0) < 1e-6 and absf(free_cam.near - 0.05) < 1e-9
+			and free_cam.far >= 150000.0,
+			"free camera matches the follow camera's projection")
+	_check(cam.current == true and free_cam.current == false,
+		"follow camera is the viewport's current camera at startup")
+
+	# Provider binding: the rig pulls body positions from the scene.
+	var from_rig: Vector3 = rig.body_position(Mock.EARTH) # untyped rig -> dynamic
+	var from_scene: Vector3 = sys._state_units(Mock.EARTH) # explicit type: := cannot infer
+	_check(from_rig.distance_to(from_scene) < 1e-6,
+		"rig body provider mirrors the scene (_state_units): gap %s" % str(from_rig.distance_to(from_scene)))
+
+# --- (b) follow snap + spring ------------------------------------------------------
+
+func _test_spring(rig, fake) -> void:
+	print("--- (b) follow snap + critically damped spring ---")
+	fake.set_pos(Mock.EARTH, Vector3(100.0, 0.0, 0.0))
+	rig.snap_camera_to(Vector3(500.0, 300.0, 400.0))
+	_check(rig.get("follow_id") == -1, "snap_camera_to parks with no follow target")
+
+	# Snap: camera lands exactly on body + view_dir * distance (view_dir =
+	# normalize(camera - body) — approach from where the camera was).
+	rig.follow_body(Mock.EARTH, 100.0, false)
+	var body: Vector3 = fake.pos(Mock.EARTH)
+	var dir: Vector3 = (Vector3(500.0, 300.0, 400.0) - body).normalized()
+	var target: Vector3 = body + dir * 100.0
+	var cam: Vector3 = rig.get("_camera").position
+	_check(cam.distance_to(target) < 1e-3,
+		"follow snap lands on body + dir*distance (gap %s)" % str(cam.distance_to(target)))
+
+	# Distance 0 = ride the body (the focus_body contract): camera exactly on it.
+	rig.follow_body(Mock.EARTH, 0.0, false)
+	cam = rig.get("_camera").position
+	_check(cam.distance_to(body) < 1e-4,
+		"distance-0 follow rides the body exactly (gap %s)" % str(cam.distance_to(body)))
+
+	# Spring convergence onto a target the SIM CLOCK MOVES: snap, tick, drift
+	# the body, tick again — a critical damper (omega 8) settles in ~0.5 s, so
+	# 150 explicit 1/60 s ticks (2.5 s) leave it sub-metre from the target.
+	fake.set_pos(Mock.EARTH, Vector3(200.0, 50.0, 0.0))
+	rig.follow_body(Mock.EARTH, 100.0, false) # snap against the new spot
+	var dir2: Vector3 = (rig.get("_camera").position - fake.pos(Mock.EARTH)).normalized()
+	for i in 75:
+		rig.step_follow(1.0 / 60.0)
+	fake.set_pos(Mock.EARTH, Vector3(150.0, 20.0, 30.0)) # the clock drifts it
+	var drift_target: Vector3 = fake.pos(Mock.EARTH) + dir2 * 100.0
+	for i in 150:
+		rig.step_follow(1.0 / 60.0)
+	cam = rig.get("_camera").position
+	_check(cam.distance_to(drift_target) < 1.0,
+		"spring chases a clock-drifted body (gap %s u after 2.5 s)" % str(cam.distance_to(drift_target)))
+
+	# Clamping: the slider-facing setter is defence in depth.
+	rig.set_follow_distance(1e9)
+	_check(float(rig.get("follow_distance")) <= 10000.0 + 1e-6,
+		"set_follow_distance clamps to MAX (10000 u)")
+	rig.set_follow_distance(-5.0)
+	_check(float(rig.get("follow_distance")) >= 0.0,
+		"set_follow_distance clamps to MIN (0 u)")
+
+# --- (c) animated focus transitions -------------------------------------------------
+
+func _test_transition(rig, fake) -> void:
+	print("--- (c) animated focus transitions ---")
+	fake.set_pos(Mock.EARTH, Vector3(100.0, 0.0, 0.0))
+	rig.snap_camera_to(Vector3(0.0, 0.0, 800.0))
+	rig.follow_body(Mock.EARTH, 120.0, true)
+	_check(bool(rig.get("_transition_active")), "animated follow starts a transition")
+
+	var body: Vector3 = fake.pos(Mock.EARTH)
+	var dir: Vector3 = (Vector3(0.0, 0.0, 800.0) - body).normalized()
+	var target: Vector3 = body + dir * 120.0
+	var cam: Vector3 = rig.get("_camera").position
+	var d_start: float = cam.distance_to(target)
+	rig.step_transition(0.2) # u = 0.25, smoothstep ease = 0.15625
+	cam = rig.get("_camera").position
+	var d_mid: float = cam.distance_to(target)
+	_check(d_mid < d_start and d_mid > 0.0,
+		"transition moves toward the target (%.1f -> %.1f u)" % [d_start, d_mid])
+	rig.step_transition(0.2) # u = 0.5, ease = 0.5 — monotonic half-way
+	cam = rig.get("_camera").position
+	var d_half: float = cam.distance_to(target)
+	_check(d_half < d_mid,
+		"smoothstep approach is monotonic (%.1f -> %.1f u)" % [d_mid, d_half])
+	rig.step_transition(0.4) # u = 1.0 — lands, hands over to the spring
+	cam = rig.get("_camera").position
+	_check(cam.distance_to(target) < 1e-3 and not bool(rig.get("_transition_active")),
+		"transition lands on the target and ends (gap %s)" % str(cam.distance_to(target)))
+
+	# The spring takes over from the landing spot: nudge the fake body and
+	# converge again.
+	fake.set_pos(Mock.EARTH, Vector3(100.0, 60.0, 0.0))
+	for i in 150:
+		rig.step_follow(1.0 / 60.0)
+	cam = rig.get("_camera").position
+	var new_target: Vector3 = fake.pos(Mock.EARTH) + dir * 120.0
+	_check(cam.distance_to(new_target) < 1.0,
+		"spring continues after the transition (gap %s u)" % str(cam.distance_to(new_target)))
+
+# --- (d) free camera -----------------------------------------------------------------
+
+func _test_free_camera(rig) -> void:
+	print("--- (d) free camera (modes, movement, mouse look, ESC) ---")
+	rig.snap_camera_to(Vector3(0.0, 0.0, 800.0))
+	rig.set_mode("free")
+	_check(rig.get("mode") == "free", "set_mode(free) flips the mode")
+	var free_cam = rig.get("_free_camera")
+	var follow_cam = rig.get("_camera")
+	_check(free_cam.current == true and follow_cam.current == false,
+		"free camera is current, follow camera is not")
+	var pos: Vector3 = free_cam.position
+	_check(pos.distance_to(Vector3(0.0, 0.0, 800.0)) < 1e-6,
+		"free camera inherits the parked spot (continuity, no view jump)")
+
+	# Movement: one second of W (local -Z) at base speed 60 u/s => 1 unit
+	# along the camera's forward axis (basis rotation — headless Shift is
+	# not pressed, so the speed is the deterministic base).
+	var before: Vector3 = free_cam.position
+	rig.move_free(Vector3(0.0, 0.0, -1.0), 1.0)
+	var moved: Vector3 = free_cam.position - before
+	_check(moved.length() > 0.5,
+		"move_free(W, 1 s) glides ~1 unit along the basis (%s)" % str(moved.length()))
+
+	# Mouse look: yaw right (screen +x) rotates the forward axis toward +X
+	# (probe-verified convention: yaw -90deg... yaw NEGATIVE points forward
+	# at +X), pitch clamps at +89 deg.
+	rig.apply_look(100.0, 0.0)
+	var fwd: Vector3 = free_cam.basis * Vector3(0.0, 0.0, -1.0)
+	_check(fwd.x > 0.2,
+		"apply_look right-turns the forward axis (x %.3f > 0.2)" % fwd.x)
+	rig.apply_look(0.0, -1e6)
+	_check(absf(float(rig.get("_pitch")) - deg_to_rad(89.0)) < 1e-3 and fwd.y >= 0.0,
+		"pitch clamps at +89 deg (look_at-style gimbal guard)")
+	fwd = free_cam.basis * Vector3(0.0, 0.0, -1.0)
+	_check(fwd.y > 0.9,
+		"clamped pitch points the forward axis nearly straight up (y %.3f)" % fwd.y)
+
+	# ESC hands control back to follow mode (capture release hatch).
+	var esc := InputEventKey.new()
+	esc.keycode = KEY_ESCAPE
+	esc.pressed = true
+	rig._unhandled_input(esc)
+	_check(rig.get("mode") == "follow", "ESC in free mode returns to follow")
+	_check(rig.get("_camera").current == true, "follow camera is current again")
+
+	# Mouse-look gating: headless mouse_mode is VISIBLE and the setter is a
+	# no-op here (probe-verified), so a raw motion event is correctly ignored.
+	var mm := InputEventMouseMotion.new()
+	mm.relative = Vector2(10.0, 5.0)
+	var basis_before: Basis = free_cam.basis
+	rig._unhandled_input(mm)
+	print("  NOTE  mouse-look events are capture-gated; headless mouse_mode stays %s (no-op setter)" % str(Input.mouse_mode))
+	_check(free_cam.basis == basis_before or Input.mouse_mode == Input.MOUSE_MODE_CAPTURED,
+		"un-captured mouse motion does not rotate the free camera")
+
+# --- (e) scene integration -------------------------------------------------------------
+
+var _sys # reused by (f): the SolarSystem3D instance from (e)
+
+func _test_scene_integration() -> void:
+	print("--- (e) SolarSystem3D scene integration ---")
+	var scene = load("res://scenes/SolarSystem3D.tscn")
+	if scene == null:
+		_check(false, "SolarSystem3D.tscn loads (again)")
+		return
+	_sys = scene.instantiate()
+	root.add_child(_sys)
+	await process_frame
+	if _sys.get_body_node(Mock.SUN) == null:
+		_sys.call("_ready")
+	if _sys.get_body_node(Mock.SUN) == null:
+		return
+
+	var rig = _sys.get_node_or_null("CameraRig")
+	var ui = _sys.get_node_or_null("CameraUI")
+	_check(rig != null and ui != null, "CameraRig and CameraUI children exist")
+	if rig == null or ui == null:
+		return
+
+	# 1. Opening state: parked on the default framing, nothing tracked, and
+	#    FRAME-STABLE across frames (spring idle, clock paused — D55 discipline).
+	var cam: Vector3 = _sys.active_camera().position
+	_check(cam.distance_to(Vector3(0.0, 600.0, 1290.0)) < 1e-6,
+		"opening framing parked at (0, 600, 1290) (got %s)" % str(cam))
+	_check(int(rig.get("follow_id")) == -1, "opening state tracks no body")
+	for i in 5:
+		await process_frame
+	_check(_sys.active_camera().position.distance_to(cam) < 1e-6,
+		"parked camera is frame-stable (no spring drift while untracked)")
+
+	# 2. focus_body(Earth): the m5 camera-relative invariant, through the rig —
+	#    Earth collapses to local ~0 AND sits exactly at the camera.
+	_sys.focus_body(Mock.EARTH)
+	var earth_local: Vector3 = _sys.get_body_node(Mock.EARTH).position
+	_check(earth_local.length() < 1e-3,
+		"focus_body(Earth): Earth local position ~0 (%s u)" % str(earth_local.length()))
+	var earth_global: Vector3 = _sys.get_body_node(Mock.EARTH).global_position
+	var cam_global: Vector3 = _sys.active_camera().global_position
+	_check(earth_global.distance_to(cam_global) < 1e-3,
+		"focused body sits at the camera (gap %s u)" % str(earth_global.distance_to(cam_global)))
+	_check(int(rig.get("follow_id")) == Mock.EARTH and float(rig.get("follow_distance")) == 0.0,
+		"focus_body rides the body: follow_id=Earth, distance 0")
+
+	# 3. Orbit meshes survive camera moves (M7 translates them instead of
+	#    re-sampling — still exactly one surface, 257 verts, no duplicates).
+	var mesh = _sys.get_orbit_mesh(Mock.EARTH)
+	_check(mesh != null and mesh.get_surface_count() == 1
+		and mesh.surface_get_arrays(0)[Mesh.ARRAY_VERTEX].size() == 257,
+		"orbit mesh intact after focus moves (1 surface, 257 verts)")
+
+	# 4. camera_moved re-anchors: parking the camera elsewhere shifts body
+	#    locals AND the orbit-line node offsets by the same delta.
+	var nodes = _sys.get("_orbit_nodes") # untyped private dict
+	var earth_node = nodes.get(Mock.EARTH)
+	var offset_before: Vector3 = earth_node.position
+	var prev_units: Vector3 = _sys.camera_position_units()
+	rig.snap_camera_to(Vector3(0.0, 600.0, 1290.0))
+	var delta: Vector3 = _sys.camera_position_units() - prev_units
+	_check(_sys.camera_position_units().distance_to(Vector3(0.0, 600.0, 1290.0)) < 1e-6,
+		"snap_camera_to parks the rig camera (re-anchor fired)")
+	_check(earth_node.position.distance_to(offset_before - delta) < 1e-4,
+		"orbit line translated by -delta (no re-sample needed)")
+	var earth_state: Vector3 = _sys._state_units(Mock.EARTH)
+	var earth_pos: Vector3 = _sys.get_body_node(Mock.EARTH).position
+	_check(earth_pos.distance_to(earth_state - _sys.camera_position_units()) < 1e-3,
+		"body locals recomputed against the new anchor")
+
+	# 5. Panel wiring — button -> rig, rig -> widgets (no-signal sync, D56).
+	var btn = ui.get("_mode_button")
+	var slider = ui.get("_distance_slider")
+	var label = ui.get("_target_label")
+	ui.call("_on_mode_toggled", true) # user clicks "Free camera"
+	_check(rig.get("mode") == "free" and slider.editable == false and btn.is_pressed(),
+		"mode button drives the rig and locks the distance slider (editable=false)")
+	rig.set_mode("follow") # rig-driven switch back (harness path)
+	_check(btn.is_pressed() == false,
+		"rig-driven mode change syncs the button (no signal re-entry)")
+
+	ui.call("_on_distance_changed", 2.0) # log10 slider: 2.0 -> 100 u
+	_check(absf(float(rig.get("follow_distance")) - 100.0) < 1e-6,
+		"distance slider maps log10 value -> units (2.0 -> 100 u)")
+
+	_sys.focus_body(Mock.EARTH) # follow_changed: riding state
+	_check(absf(float(slider.value) - 0.0) < 1e-6 and String(label.text).contains("riding"),
+		"riding state syncs slider to 0 and the readout says 'riding' (got '%s')" % label.text)
+	rig.follow_body(Mock.EARTH, 100.0, false)
+	_check(absf(float(slider.value) - 2.0) < 1e-6 and String(label.text).contains("Earth"),
+		"follow at 100 u syncs slider (2.0) and names the target (got '%s')" % label.text)
+
+# --- (f) scale at extremes --------------------------------------------------------------
+
+func _test_extremes() -> void:
+	print("--- (f) scale handling at the extremes ---")
+	if _sys == null or _sys.get_body_node(Mock.SUN) == null:
+		_check(false, "scene available for the extremes group")
+		return
+	var rig = _sys.get_node_or_null("CameraRig")
+	if rig == null:
+		return
+	var cam = _sys.active_camera()
+
+	# 1. Far plane covers 2x the Pluto-range geometry (camera-relative: the
+	#    worst |body - camera| is bounded by ~2x the farthest body radius).
+	var max_dist := 0.0
+	for id in Mock.ORDER:
+		var p: Vector3 = _sys._state_units(id) # explicit type: := cannot infer
+		max_dist = maxf(max_dist, p.length())
+	_check(cam.far > 2.0 * max_dist,
+		"far plane %s covers 2x the Pluto range (%s u)" % [str(cam.far), str(max_dist)])
+
+	# 2. Focus-snap + zoom on EVERY catalog body: snap lands exactly on the
+	#    body; zoom lands exactly at body + dir*10 000 u; no look_at crashes
+	#    (the degenerate guards cover distance 0 and vertical directions).
+	var snap_bad := []
+	for id in Mock.ORDER:
+		rig.follow_body(id, 0.0, false)
+		var body: Vector3 = _sys._state_units(id)
+		if _sys.active_camera().position.distance_to(body) > 1e-3:
+			snap_bad.append(Mock.body_name(id))
+		rig.follow_body(id, 10000.0, false)
+		if _sys.active_camera().position.distance_to(body) < 9999.0:
+			snap_bad.append("zoom " + Mock.body_name(id))
+	_check(snap_bad.is_empty(),
+		"focus-snap + max zoom exact on all %d bodies (bad: %s)"
+		% [Mock.ORDER.size(), "none" if snap_bad.is_empty() else ", ".join(snap_bad)])
+
+	# 3. Park at Pluto at max zoom: every body local stays finite and
+	#    float32-sane — the camera-relative scheme's whole point at extremes.
+	rig.follow_body(Mock.PLUTO, 10000.0, false)
+	for i in 30:
+		await process_frame # let any spring residue settle (target is static)
+	var local_bad := []
+	for id in Mock.ORDER:
+		var p: Vector3 = _sys.get_body_node(id).position
+		if not is_finite(p.x) or not is_finite(p.y) or not is_finite(p.z) or p.length() > 1e6:
+			local_bad.append("%s %s" % [Mock.body_name(id), str(p.length())])
+	_check(local_bad.is_empty(),
+		"all body locals finite and < 1e6 u with the camera at Pluto+10k u (bad: %s)"
+		% ("none" if local_bad.is_empty() else ", ".join(local_bad)))
+	_check(_sys.camera_position_units().length() < 1e6,
+		"camera anchor itself stays float32-sane (%s u)" % str(_sys.camera_position_units().length()))
