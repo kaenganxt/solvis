@@ -26,6 +26,9 @@ The scene runs on a built-in mock ephemeris (analytic Kepler orbits) by default;
 live Horizons data is opt-in per object via the in-game "add by ID" panel — the
 backend session never auto-starts (PLAN.md D65).
 
+All verification gates (backend tests, headless checks, visual smoke test) run
+with one command: `./scripts/check.sh` — see AGENTS.md §6–§7.
+
 ## Docs
 
 - [`PLAN.md`](PLAN.md) — canonical status file: decisions (D1–D67), Horizons API

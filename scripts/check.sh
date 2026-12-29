@@ -1,0 +1,115 @@
+#!/usr/bin/env bash
+#
+# Solvis verification gates — AGENTS.md §7 "definition of done" in one command.
+# Every gate runs; results are collected and summarized; exit 0 only if all
+# passed. The commands below mirror AGENTS.md §6 — keep both in sync.
+#
+# Usage: ./scripts/check.sh [--skip-render | --help]
+
+set -u
+
+usage() {
+  cat <<'EOF'
+Usage: ./scripts/check.sh [options]
+
+Runs the full Solvis verification suite (AGENTS.md §6–§7):
+  1. backend:  build the GDExtension, clippy (-D warnings), workspace tests,
+               wasm32 check of solvis-core
+  2. frontend: Godot editor import pass, headless gates m5–m8
+  3. visual:   render_smoke.gd under Xvfb + Mesa llvmpipe (real rasterization)
+
+Options:
+  --skip-render   skip the visual gate (the slowest step; needs xvfb-run)
+  --help          show this help
+EOF
+}
+
+SKIP_RENDER=0
+case "${1:-}" in
+  "")            ;;
+  --skip-render) SKIP_RENDER=1 ;;
+  --help)        usage; exit 0 ;;
+  *)             echo "check.sh: unknown option '$1'" >&2; usage >&2; exit 2 ;;
+esac
+
+# Run from the repo root no matter where the script is invoked.
+cd "$(dirname "${BASH_SOURCE[0]}")/.." || { echo "check.sh: cannot cd to repo root" >&2; exit 1; }
+
+# --- prerequisite tools ------------------------------------------------------
+for tool in godot cargo; do
+  command -v "$tool" >/dev/null 2>&1 || { echo "check.sh: '$tool' not in PATH" >&2; exit 1; }
+done
+if [ "$SKIP_RENDER" -eq 0 ] && ! command -v xvfb-run >/dev/null 2>&1; then
+  echo "check.sh: xvfb-run missing — install xorg-server-xvfb or use --skip-render" >&2
+  exit 1
+fi
+
+# --- step harness ------------------------------------------------------------
+results=(); n_pass=0; n_fail=0; n_skip=0
+total_start=$SECONDS
+
+run_step() { # run_step <name> <function> — failure is recorded; the suite continues
+  local name="$1" fn="$2" t0=$SECONDS
+  printf '\n>>> %s\n' "$name"
+  if "$fn"; then
+    results+=("PASS  $name  ($((SECONDS - t0))s)"); n_pass=$((n_pass + 1))
+  else
+    results+=("FAIL  $name  ($((SECONDS - t0))s)"); n_fail=$((n_fail + 1))
+  fi
+}
+
+skip_step() { # skip_step <name> <reason>
+  results+=("SKIP  $1  ($2)"); n_skip=$((n_skip + 1))
+}
+
+# --- backend -----------------------------------------------------------------
+step_build()  { (cd backend && cargo build -p solvis-gdext); }       # debug .so the game loads (D9)
+# NOTE: the `--` separator is load-bearing — cargo-clippy 0.1.98 forwards a
+# bare `-D warnings` to its internal `cargo check` invocation, which rejects
+# it ("unexpected argument '-D'"). Lint flags must go after `--` (verified
+# 2026-12-29; AGENTS.md §6 carries the same note).
+step_clippy() { (cd backend && cargo clippy --workspace --all-targets -- -D warnings); }
+step_test()   { (cd backend && cargo test --workspace); }
+step_wasm()   { (cd backend && cargo check -p solvis-core --target wasm32-unknown-unknown); }
+
+# --- frontend ----------------------------------------------------------------
+step_import() { godot --headless --editor --path game --quit; }      # editor import pass (D9)
+step_m5()     { timeout 60  godot --headless --path game --script res://tests/m5_check.gd; }
+step_m6()     { timeout 60  godot --headless --path game --script res://tests/m6_check.gd; }
+step_m7()     { timeout 60  godot --headless --path game --script res://tests/m7_check.gd; }
+step_m8()     { timeout 180 godot --headless --path game --script res://tests/m8_check.gd; }
+
+# --- visual ------------------------------------------------------------------
+step_render() {
+  # Generous cap; the documented command (AGENTS.md §6) has none — an Xvfb
+  # hang must not block the suite forever.
+  timeout 300 env LIBGL_ALWAYS_SOFTWARE=1 xvfb-run -a -s "-screen 0 1600x900x24" \
+    godot --path game --display-driver x11 --rendering-driver opengl3 \
+    --script res://tests/render_smoke.gd
+}
+
+run_step "backend: build GDExtension"        step_build
+run_step "backend: clippy (-D warnings)"     step_clippy
+run_step "backend: workspace tests"          step_test
+run_step "backend: solvis-core wasm check"   step_wasm
+run_step "frontend: editor import pass"      step_import
+run_step "frontend: m5 render/math gates"    step_m5
+run_step "frontend: m6 time-system gates"    step_m6
+run_step "frontend: m7 camera-rig gates"     step_m7
+run_step "frontend: m8 object-panel gates"   step_m8
+if [ "$SKIP_RENDER" -eq 1 ]; then
+  skip_step "visual: render smoke" "--skip-render"
+else
+  run_step "visual: render smoke (Xvfb + llvmpipe)" step_render
+fi
+
+# --- summary -----------------------------------------------------------------
+printf '\n============================================================\n'
+printf 'Solvis check: %d passed, %d failed, %d skipped  (%ds)\n' \
+  "$n_pass" "$n_fail" "$n_skip" "$((SECONDS - total_start))"
+for r in "${results[@]}"; do printf '  %s\n' "$r"; done
+if [ "$n_fail" -gt 0 ]; then
+  printf '\nAt least one gate failed — see its output above and AGENTS.md §6.\n' >&2
+  exit 1
+fi
+printf 'All gates green.\n'

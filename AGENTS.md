@@ -29,6 +29,7 @@ object. Details: PLAN.md §1 (goal), §2 (decisions), §3 (API findings),
 solvis/
 ├── backend/           Rust workspace (solvis-core / solvis-gdext / solvis-cli)
 │   ├── .cargo/config.toml   godot-rust env wiring → vendored 4.8 API dumps
+│   ├── rust-toolchain.toml  pinned toolchain (1.98.1 + rustfmt/clippy + wasm)
 │   ├── godot-api/           extension_api.json + gdextension_interface.json
 │   └── target/              build artifacts (untracked)
 ├── game/              Godot 4.8 project
@@ -38,9 +39,9 @@ solvis/
 │   ├── probes/        bg_probe.gd, light_probe.gd (kept diagnostics)
 │   ├── assets/        textures/ (SVS set pending — M10)
 │   └── shaders/       empty until M10
+├── scripts/           check.sh — all verification gates in one command (§6)
 ├── godot-docs/        local Godot 4.8 docs reference (untracked, 459 MB)
-├── scripts/           empty placeholder (unused)
-└── PLAN.md / AGENTS.md / README.md / .gitignore
+└── PLAN.md / AGENTS.md / README.md / LICENSE / .editorconfig / .gitignore
 ```
 
 Annotated file-level tree: PLAN.md §5.
@@ -181,8 +182,10 @@ cargo build -p solvis-gdext     # debug .so → backend/target/debug/libsolvis.s
 
 The `.cargo/config.toml` env wiring points godot-rust at the vendored 4.8 API
 dumps automatically (D6). `game/solvis.gdextension` loads the library via
-`res://`-relative paths with both `linux.debug.x86_64` and `linux.release.x86_64`
-keys (D9 recipe; both currently point at the debug build).
+`res://`-relative paths with both `linux.debug.x86_64` (→ `target/debug`, used by a
+debug editor build) and `linux.release.x86_64` (→ `target/release`, used by the
+stock release engine binary — feature-tag semantics per
+`gdextension_file.rst`; D9 recipe).
 
 ### Frontend gates (run after any change under `game/` or `backend/`)
 
@@ -217,14 +220,28 @@ comes from `mesa`/`libgl`). The same invocation pattern runs the kept probes:
 ```sh
 cd backend
 cargo test --workspace                                       # unit + fixture tests
-cargo clippy --workspace --all-targets -D warnings           # zero warnings is the standing bar
+cargo clippy --workspace --all-targets -- -D warnings        # zero warnings is the standing bar
 cargo check -p solvis-core --target wasm32-unknown-unknown   # WASM-safety (D4; default features)
 cargo run -p solvis-cli -- --help                            # backend pipeline w/o Godot
                                                              # (fetch / obj / catalog / window)
 ```
 
+**Clippy quirk (verified 2026-12-29):** the `--` separator before `-D warnings`
+is load-bearing — cargo-clippy 0.1.98 forwards a bare `-D` to its internal
+`cargo check` invocation, which rejects it (`unexpected argument '-D'`).
+Lint flags must go after `--`. (Older PLAN.md changelog lines cite the bare
+form; the `--` form is the one that actually runs.)
+
 Offline tests use the recorded fixtures in `backend/solvis-core/fixtures/`
 (byte-exact live responses); the `net`/`clock`/`fs` features gate the live paths.
+
+### One command
+
+`./scripts/check.sh` runs every gate above in order (build → clippy → test →
+wasm → editor import → m5–m8 → render smoke), collects pass/fail per step, and
+exits non-zero if anything failed. `--skip-render` omits the visual gate. The
+script is the executable mirror of this section — when a command changes here,
+change it there too.
 
 ## 7. Definition of done (per change / milestone)
 

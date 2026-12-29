@@ -1,0 +1,34 @@
+# Solvis .editorconfig — codifies the conventions the code already follows:
+# Rust = 4 spaces (rustfmt's hard rule; the .rs sources are space-indented),
+# GDScript/GDShader = tabs (Godot's editor default; the .gd sources are
+# tab-indented).
+#
+# Deliberately NO indent rules for Godot-managed files (.tscn/.uid/
+# project.godot/.gdextension — Godot rewrites them its own way; see the
+# exclusion section below, which also keeps Godot from fighting our trailing-
+# whitespace/final-newline settings), and none for the recorded JSON fixtures
+# in backend/solvis-core/fixtures/ (byte-exact live responses; a save-time
+# "fix" would break the fixtures.rs assertions — covered by the md/json rule).
+
+root = true
+
+[*]
+charset = utf-8
+end_of_line = lf
+insert_final_newline = true
+trim_trailing_whitespace = true
+
+[*.{rs,toml,sh}]
+indent_style = space
+indent_size = 4
+
+[*.{gd,gdshader}]
+indent_style = tab
+indent_size = 4
+
+[*.{md,json}]
+trim_trailing_whitespace = false
+
+[*.{tscn,tres,uid,godot,gdextension}]
+trim_trailing_whitespace = false
+insert_final_newline = false
