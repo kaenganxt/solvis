@@ -14,11 +14,12 @@ extends SceneTree
 ##       `SolvisBackend` identifier anywhere: the file parses without the
 ##       extension (same pattern as m6 group (b)).
 ##   (c) SolarSystem3D scene + UiObjectPanel integration (mock-first):
-##       panel built with all layers on, NO implicit backend session
-##       (D64), layer toggles via scene API AND checkbox wiring, catalog
-##       search filter + selection focus, search & add result population
-##       (D84 — typing never opts in; selection does), add_body_from_meta
-##       meta pipeline (nil radius -> clamp), the public M8 API surface.
+##       panel built with all layers on, NO implicit backend session at
+##       startup (D65), layer toggles via scene API AND checkbox wiring,
+##       catalog search filter + selection focus, search & add result
+##       population (D84/D86 — a miss query opts in to the backend; local
+##       hits and bare IDs stay mock-first), add_body_from_meta meta
+##       pipeline (nil radius -> clamp), the public M8 API surface.
 ##   (d) backend mission-window flow (skipped without the extension):
 ##       lazy session opt-in, search & add through the panel (already-rendered
 ##       status; the 400-trap select moved to the END of the group — M10
@@ -33,16 +34,17 @@ extends SceneTree
 ##       body from the fetched metadata; a failed OBJ_DATA (no physical
 ##       data — asteroid 400's real-world outcome) is reported and leaves
 ##       no body; fetch_progress stays silent for the OBJ_DATA family.
-##   (f) D85 full-catalog warm-up (scripted fake, NO network): typing a
-##       miss query with NO session constructs nothing (D64 holds); a
-##       session without the listing methods keeps the search local; a
-##       cold-cache miss submits the async MB-listing job once (a second
-##       miss while in flight does not re-submit); a FAILED settle reports
-##       and leaves the search local; the next miss re-submits and a
-##       SUCCESS settle lands the listing — the current query re-scores
-##       against it (alias widening: "luna" finds the Moon), _resolve_target
-##       widens too, and fetch_progress stays silent. A WARM disk cache
-##       serves the listing synchronously with no submission at all.
+##   (f) D85/D86 full-catalog warm-up (scripted fake, NO network): a miss
+##       query with NO session opts in and constructs one (D86 — typing is
+##       the opt-in; D65 holds: never at startup); a session without the
+##       listing methods keeps the search local; a cold-cache miss submits
+##       the async MB-listing job once (a second miss while in flight does
+##       not re-submit); a FAILED settle reports and leaves the search
+##       local; the next miss re-submits and a SUCCESS settle lands the
+##       listing — the current query re-scores against it (alias widening:
+##       "luna" finds the Moon), _resolve_target widens too, and
+##       fetch_progress stays silent. A WARM disk cache serves the listing
+##       synchronously with no submission at all.
 ##
 ## Run:  timeout 180 godot --headless --path game --script res://tests/m8_check.gd
 ## Exit code 0 = every check passed.
@@ -374,8 +376,13 @@ func _test_scene_panel() -> void:
 	var info: Variant = ui.get("_catalog_info")
 	_check(info.text.find("Earth") >= 0, "browser info line names the focused body")
 
-	# Search & add (D84): live results while typing; the backend session is
-	# created LAZILY on SELECTION only — typing/searching never opts in (D64).
+	# Search & add (D84/D86): live results while typing. D86: a query the
+	# local catalog cannot answer opts in to the backend right here —
+	# ensure_backend_provider() is idempotent and only ever runs on this
+	# user action, never at startup (D65 holds; typing IS the opt-in).
+	# A cold host cache submits one real listing fetch here, a warm one
+	# serves from disk — either way the reset below keeps the D84-semantics
+	# assertions that follow cache-independent.
 	var add_search: Variant = ui.get("_add_search")
 	var add_results: Variant = ui.get("_add_results")
 	var status: Variant = ui.get("_status_label")
@@ -383,7 +390,13 @@ func _test_scene_panel() -> void:
 	ui.call("_on_add_search_changed", "zzz")
 	_check(add_results.item_count == 0 and not add_results.visible,
 		"non-matching query -> no results, list stays hidden")
-	_check(sys.backend_provider() == null, "searching never opts in to the backend (D64 holds)")
+	if ClassDB.class_exists("SolvisBackend"):
+		_check(sys.backend_provider() != null,
+			"a miss query opts in to the backend (D86 — typing is the opt-in)")
+		ui.set("_mb_entries", []) # a warm-cache serve must not leak into the assertions below
+	else:
+		_check(sys.backend_provider() == null,
+			"no extension -> a miss query cannot opt in; search stays local")
 	add_search.text = "moon"
 	ui.call("_on_add_search_changed", "moon")
 	_check(add_results.item_count == 1 and int(add_results.get_item_metadata(0)) == Mock.MOON,
@@ -401,7 +414,10 @@ func _test_scene_panel() -> void:
 	_check(add_results.item_count == 1 and add_results.get_item_text(0).find("Horizons") >= 0,
 		"unmatched bare id -> one 'look it up on Horizons' result")
 	_check(int(add_results.get_item_metadata(0)) == 400, "the lookup result carries the queried id")
-	_check(sys.backend_provider() == null, "still no session after searching (selection not fired yet)")
+	# The bare-ID path NEVER warms the listing (D84's bar, kept under D86):
+	# the panel's listing must still be empty after this query.
+	var mb_after_bare: Array = ui.get("_mb_entries")
+	_check(mb_after_bare.is_empty(), "a bare-ID query never warms the listing")
 	# Empty query hides the list again — the idle panel keeps its baseline rect.
 	add_search.text = ""
 	ui.call("_on_add_search_changed", "")
@@ -711,7 +727,7 @@ func _test_objdata_flow() -> void:
 	_check(sys3.pending_objdata_count() == 0, "both settles drained the OBJ_DATA tracker")
 	_check(counter.n == 0, "fetch_progress stayed silent through the whole OBJ_DATA flow")
 
-# --- scripted fake backend session (D85 full-catalog warm-up) ------------------
+# --- scripted fake backend session (D85/D86 full-catalog warm-up) --------------
 
 ## Stands in for backend_ephemeris_provider.gd for the MB-listing flow
 ## (ObjDataFake's pattern): mb_catalog() is the synchronous disk-cache read
@@ -740,10 +756,10 @@ class MbFake:
 	func meta(id: int) -> Dictionary:
 		return {"id": id, "found": false}
 
-# --- (f) D85 full-catalog warm-up (scripted fake, no network) ------------------
+# --- (f) D85/D86 full-catalog warm-up (scripted fake, no network) --------------
 
 func _test_mb_catalog_flow() -> void:
-	print("--- (f) D85 full-catalog warm-up (scripted fake session) ---")
+	print("--- (f) D85/D86 full-catalog warm-up (scripted fake session) ---")
 	var scene_res = load("res://scenes/SolarSystem3D.tscn")
 	if scene_res == null:
 		_check(false, "SolarSystem3D.tscn loads")
@@ -762,14 +778,26 @@ func _test_mb_catalog_flow() -> void:
 	var add_results: Variant = ui4.get("_add_results")
 	var status: Variant = ui4.get("_status_label")
 
-	# (1) Typing never opts in (D84/D64 hold verbatim): a miss query with NO
-	# session leaves the search on the local catalog and constructs nothing.
+	# (1) D86 opt-in: a miss query with NO session constructs one right here
+	# — ensure_backend_provider() (idempotent, user-action only, never at
+	# startup; D65 holds — typing IS the opt-in). The query still yields no
+	# local results. On a cold host cache this submits one real listing
+	# fetch; its settle is NEVER drained (scenario (3) swaps the provider
+	# synchronously, before any frame can poll it — and dropping a provider
+	# mid-job is safe: the Rust worker's JoinHandle is discarded and the
+	# thread exits when the sender drops, so nothing blocks). The panel's
+	# listing + the scene's pending flag are reset so the scripted scenarios
+	# below stay deterministic regardless of the host's cache state.
 	add_search.text = "luna"
 	ui4.call("_on_add_search_changed", "luna")
-	_check(add_results.item_count == 0 and not add_results.visible,
-		"miss query 'luna' with no session -> no results, list stays hidden")
-	_check(sys4.backend_provider() == null,
-		"warm-up never creates a backend session (D64 holds)")
+	if ClassDB.class_exists("SolvisBackend"):
+		_check(sys4.backend_provider() != null,
+			"a miss query with no session opts in to the backend (D86)")
+	else:
+		_check(sys4.backend_provider() == null,
+			"no extension -> the opt-in cannot construct a session; search stays local")
+	ui4.set("_mb_entries", []) # a warm-cache serve must not leak into the fake-driven scenarios
+	sys4._pending_mb = false # a cold-cache real submission must not trip the in-flight guard
 
 	# (2) A session WITHOUT the listing methods (the plain harness fake)
 	# keeps the search local — no crash, no submission.

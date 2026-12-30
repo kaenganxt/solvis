@@ -38,17 +38,18 @@ class_name UiObjectPanel
 ##                      resolves THIS field's text (bare integer = id; else a
 ##                      unique name/id match), so Fetch keeps working off the
 ##                      same input.
-##                      D85: once a backend session ALREADY EXISTS, a query
-##                      that misses the local catalog and is not a bare ID
-##                      warms the full Horizons MB listing (the authoritative
-##                      id↔name table, ~827 bodies): a synchronous
-##                      disk-cache read first (offline, instant — the listing
-##                      is near-static), else an async worker job whose
-##                      settle arrives as horizons_catalog_settled. Loaded
-##                      listing supersedes the local catalog as the search
-##                      source (and feeds _resolve_target). Typing itself
-##                      still never opts in (D84/D64 hold verbatim — the
-##                      session is created by the first add/fetch).
+##                      D85/D86: a query that misses the local catalog and is
+##                      not a bare ID opts in to the backend right here —
+##                      ensure_backend_provider() (idempotent, user-action
+##                      only, never at startup; D65 holds) — and warms the
+##                      full Horizons MB listing (the authoritative id↔name
+##                      table, ~827 bodies): a synchronous disk-cache read
+##                      first (offline, instant — the listing is near-static),
+##                      else an async worker job whose settle arrives as
+##                      horizons_catalog_settled. The loaded listing
+##                      supersedes the local catalog as the search source
+##                      (and feeds _resolve_target). Local hits and bare IDs
+##                      stay mock-first — no session, no request.
 ##   - mission window   start-JD + days LineEdits + step OptionButton
 ##                      ("1d"/"1h"/"10m" — the backend StepPolicy ladder) +
 ##                      Fetch button. Submits a non-blocking request_window
@@ -394,9 +395,9 @@ func _populate_add_results(query: String) -> void:
 		_add_results.set_item_metadata(_add_results.item_count - 1, int(query))
 		hits += 1
 	elif hits == 0:
-		# D85 warm-up trigger: a miss in the local catalog that is NOT a
-		# bare ID. The listing loads only when a session ALREADY EXISTS —
-		# typing never opts in (D84/D64 hold verbatim).
+		# D86 warm-up trigger: a miss in the local catalog that is NOT a
+		# bare ID — the query opts in to the backend (ensure runs inside
+		# _warm_full_catalog) and warms the full listing.
 		_warm_full_catalog(query)
 	# Hidden while idle (no query / no matches): a hidden child contributes
 	# to NEITHER the container's minimum size NOR its layout (tree probe),
@@ -404,27 +405,43 @@ func _populate_add_results(query: String) -> void:
 	# the +90px rides D78's re-pin when they do.
 	_add_results.visible = hits > 0
 
-## D85: warm the full Horizons MB listing — the authoritative id↔name table
-## behind this search. First a synchronous disk-cache read: the listing is
-## near-static, so a previous session's cache serves instantly and offline
-## — the CURRENT query is then re-scored against it. A cold cache submits
-## the async worker job (the scene tracks + polls it, D30); the settle
-## handler re-populates when the listing lands. Guards, in order: no
-## session or a session without the listing methods (harness fakes) leaves
-## the search on the local catalog; a fetch already in flight waits for its
-## settle instead of re-submitting.
+## D85/D86: warm the full Horizons MB listing — the authoritative id↔name
+## table behind this search. D86: a query the local catalog cannot answer
+## opts in to the backend right here (ensure_backend_provider — idempotent,
+## this user action only, never at startup; D65 holds). First a synchronous
+## disk-cache read: the listing is near-static, so a previous session's
+## cache serves instantly and offline — the CURRENT query is then re-scored
+## against it. A cold cache submits the async worker job (the scene tracks +
+## polls it, D30); the settle handler re-populates when the listing lands.
+## Guards, in order: the listing is ALREADY loaded (a miss against it is
+## final — this also bounds the re-score: a query nothing matches re-enters
+## the warm-up once, finds the listing set, and stops); no session
+## constructable (extension missing) or one without the listing methods
+## (harness fakes) leaves the search on the local catalog; a fetch already
+## in flight waits for its settle instead of re-submitting.
 func _warm_full_catalog(query: String) -> void:
+	if not _mb_entries.is_empty():
+		return # listing already loaded — a miss is final; also stops the
+		# warm-cache re-score cycle for a query nothing matches (recursion)
 	var bp = scene.backend_provider()
+	if bp == null:
+		# D86: a query the local catalog cannot answer opts in to the
+		# backend right here — ensure() is idempotent and guarded (D57/D65:
+		# it only ever runs on this user action, never at startup), and
+		# answers null without the extension (the search then stays local,
+		# silently).
+		bp = scene.ensure_backend_provider()
 	if bp == null or not bp.has_method("mb_catalog"):
-		return # typing/searching never creates a session (D84/D64)
+		return # no session constructable, or one without the listing methods
 	if scene.pending_horizons_catalog() > 0:
 		return # a listing job is already in flight — its settle re-populates
 	var cached: Array = bp.mb_catalog()
 	if not cached.is_empty():
 		_mb_entries = cached
 		_status_label.text = "Full Horizons catalog loaded from the offline disk cache (%d bodies) — searching it." % cached.size()
-		# Re-score THIS query against the loaded listing. Bounded: _mb_entries
-		# is set now, so the warm-up branch cannot re-enter on the second pass.
+		# Re-score THIS query against the loaded listing. Bounded by the
+		# guard above: a query nothing matches re-enters the warm-up once,
+		# finds _mb_entries set, and stops there.
 		_populate_add_results(query)
 		return
 	if scene.request_horizons_catalog() > 0:

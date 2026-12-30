@@ -217,8 +217,10 @@ touches it off the main thread.
   wire dicts are normalised **by the provider**, so scene indexing is
   source-agnostic. The backend session is **never auto-selected, never
   preloaded** (`SolvisBackend.new()` spawns the worker eagerly) — it is
-  materialised only on user search & add opt-in (`scene.ensure_backend_provider()`),
-  runtime-`load()`ed behind a `ClassDB.class_exists` guard (D57/D65).
+  materialised only on user opt-in: a search & add selection, or a search
+  query that misses the local catalog (D86; `scene.ensure_backend_provider()`,
+  idempotent), runtime-`load()`ed behind a `ClassDB.class_exists` guard
+  (D57/D65).
 - **Precision (D47/D48)** — world positions computed in f64 kilometres;
   rendering via a **camera-relative anchor**: `UniverseRoot` tracks the
   camera, body local position = P_body − P_cam (f64 → f32), so float32
@@ -273,8 +275,8 @@ touches it off the main thread.
   log distance slider, target readout), **object** bottom-right (layer
   toggles default-on, searchable catalog browser, search & add (live
   name/id filter + Horizons-lookup fallback for bare IDs, D84; a miss
-  query with a session already present warms the full Horizons MB
-  listing — disk-cached, alias-widened matching, D85) with `meta()`
+  query opts in to the backend and warms the full Horizons MB listing
+  — disk-cached, alias-widened matching, D85/D86) with `meta()`
   validation + OBJ_DATA auto-fetch, mission-window lazy fetch with
   indeterminate progress bar — D66/D76/D77/D82), **display** top-right
   (size multiplier, label/orbit toggles AND-composed with layer state —
