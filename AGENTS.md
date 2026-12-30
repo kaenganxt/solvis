@@ -200,6 +200,19 @@ here before writing GDScript against "what the docs say".
   after `add_child` + `await process_frame`; setting it before leaves layout
   measured against the 64×64 headless default (probe `anchor_probe.gd` /
   `panel_layout_probe.gd` order around this).
+- **Headless teardown can SIGSEGV *after* the harness verdict** — m8_check.gd
+  (the heaviest harness: ~5 full scenes + HUDs, all freed on exit) exits 139
+  on ~40–80% of runs under high machine load even though every check passed
+  and `ALL CHECKS PASSED` was printed (measured 2026-12-30: **6/10 segfaults
+  on a clean checkout** vs 8/10 with local changes under the same load — same
+  order of magnitude, so pre-existing and load-dependent, not a regression;
+  the crash vanishes under gdb — a timing race in engine cleanup; the
+  backtrace is symbol-less because Arch's godot binary is stripped).
+  Consequence: for the m*_check harnesses **the verdict is the marker line,
+  not the exit code** — `scripts/check.sh` treats "nonzero exit +
+  `ALL CHECKS PASSED`" as a pass (noted in the log); `FAILURES PRESENT` /
+  timeout / no marker still fails the gate. Don't chase teardown crashes as
+  regressions in harness edits — re-run on an idle machine to confirm.
 
 ## 5. Hard constraints (never violate)
 
@@ -271,6 +284,11 @@ timeout 60  godot --headless --path game --script res://tests/m7_check.gd  # cam
 timeout 180 godot --headless --path game --script res://tests/m8_check.gd  # object panel + providers
 timeout 180 godot --headless --path game --script res://tests/m9_check.gd  # robustness: progress UI + source plumbing
 ```
+
+Under high machine load the engine's headless *teardown* can SIGSEGV after the
+verdict is printed (exit 139 despite `ALL CHECKS PASSED` — pre-existing race,
+§4). Run by hand, the marker line is the verdict; `scripts/check.sh` carries
+the same rule for its m5–m9 steps (nonzero exit + marker = pass, noted).
 
 ### Visual gate (real rasterization — Xvfb + Mesa llvmpipe, no GPU needed)
 

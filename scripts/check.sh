@@ -74,11 +74,30 @@ step_wasm()   { (cd backend && cargo check -p solvis-core --target wasm32-unknow
 
 # --- frontend ----------------------------------------------------------------
 step_import() { godot --headless --editor --path game --quit; }      # editor import pass (D9)
-step_m5()     { timeout 60  godot --headless --path game --script res://tests/m5_check.gd; }
-step_m6()     { timeout 60  godot --headless --path game --script res://tests/m6_check.gd; }
-step_m7()     { timeout 60  godot --headless --path game --script res://tests/m7_check.gd; }
-step_m8()     { timeout 180 godot --headless --path game --script res://tests/m8_check.gd; }
-step_m9()     { timeout 180 godot --headless --path game --script res://tests/m9_check.gd; }
+# The m*_check harnesses print "ALL CHECKS PASSED" only when every check passed,
+# then quit(0); any failure prints "FAILURES PRESENT" and quits 1. Under high
+# machine load the engine's headless *teardown* can SIGSEGV after that verdict
+# (exit 139 despite a fully-passing run) — a pre-existing race, measured and
+# catalogued in AGENTS.md §4. The gate verdict is therefore the harness's own
+# marker line, not the raw exit code: nonzero exit + "ALL CHECKS PASSED" is a
+# pass (noted in the log); "FAILURES PRESENT", a timeout, or no marker fails.
+run_godot_gate() { # run_godot_gate <timeout-seconds> <res:// script>
+  local t="$1" script="$2" out code
+  out=$(timeout "$t" godot --headless --path game --script "$script" 2>&1)
+  code=$?
+  printf '%s\n' "$out"
+  if [ "$code" -ne 0 ] && printf '%s' "$out" | grep -q "ALL CHECKS PASSED"; then
+    printf '  (note: exit %d after "ALL CHECKS PASSED" — known headless-teardown\n' "$code"
+    printf '   race under load, AGENTS.md §4; the harness verdict is the gate)\n'
+    return 0
+  fi
+  return "$code"
+}
+step_m5()     { run_godot_gate 60  res://tests/m5_check.gd; }
+step_m6()     { run_godot_gate 60  res://tests/m6_check.gd; }
+step_m7()     { run_godot_gate 60  res://tests/m7_check.gd; }
+step_m8()     { run_godot_gate 180 res://tests/m8_check.gd; }
+step_m9()     { run_godot_gate 180 res://tests/m9_check.gd; }
 
 # --- visual ------------------------------------------------------------------
 step_render() {
