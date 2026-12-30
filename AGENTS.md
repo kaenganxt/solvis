@@ -37,9 +37,9 @@ solvis/
 │   ├── scripts/       app code only (D59)
 │   ├── tests/         m5/m6/m7/m8/m9_check.gd + render_smoke.gd (the gates)
 │   ├── probes/        bg_probe.gd, light_probe.gd, anchor_probe.gd,
-│   │                  panel_layout_probe.gd (kept diagnostics)
-│   ├── assets/        textures/ (SVS set pending — M10)
-│   └── shaders/       empty until M10
+│   │                  panel_layout_probe.gd, sphere_probe.gd (kept diagnostics)
+│   ├── assets/        textures/ (Solar System Scope set, CC BY 4.0 + CREDITS.md)
+│   └── shaders/       sun_glow.gdshader (Sun glow, unshaded spatial)
 ├── scripts/           check.sh — all verification gates in one command (§6)
 ├── godot-docs/        local Godot 4.8 docs reference (untracked, 459 MB)
 └── PLAN.md / AGENTS.md / README.md / LICENSE / .editorconfig / .gitignore
@@ -156,6 +156,14 @@ here before writing GDScript against "what the docs say".
   appends a second one — rebuild in place.
 - `Node3D.look_at` **fails** when position == target or the direction is parallel
   to up — guard both (`camera_rig.gd::_aim_at_body` is the precedent).
+- **Spatial shaders: `COLOR` is a fragment INPUT, not an output** — writing
+  `COLOR` in `fragment()` fails with the misleading *"Constants cannot be
+  modified"* (the canvas_item intuition "COLOR is the colour output" does not
+  hold for `shader_type spatial`; there `COLOR` is `in vec4`, passed through
+  from `vertex()`). The writable colour output is **`ALBEDO`** (`out vec3`);
+  with `render_mode unshaded` the albedo *is* the final colour
+  (`sun_glow.gdshader` is the precedent; docs agree — the error message
+  misleads, so this lands here as a look-up-first trap).
 - Headless runs use Godot's **dummy** rendering driver — they never rasterize a
   pixel and are blind to visual bugs; use the render-smoke harness (§6) for those.
 

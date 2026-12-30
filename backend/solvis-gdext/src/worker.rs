@@ -7,6 +7,10 @@
 //!   thread, and `task::spawn` panics off the main thread).
 //! - The main thread enqueues [`Job`]s over a `std::sync::mpsc` channel; the
 //!   worker pushes [`JobEvent`]s into a shared `Arc<Mutex<VecDeque<JobEvent>>>`.
+//!   Two job kinds share the one thread (M10): [`Job::Window`] ephemeris
+//!   fetches (the M5–M9 workhorse, map/disk-cached) and [`Job::ObjData`]
+//!   physical-properties fetches (uncached — small narrative responses
+//!   re-fetched on demand by the add-by-ID path).
 //! - The main thread drains events via `WorkerHandle::drain_events` (surfaced
 //!   to GDScript as `poll_ready()`). No cross-thread signal emission.
 //! - A shared in-memory window map (`HashMap<i64, EphemerisWindow>`, latest
@@ -20,23 +24,38 @@ use std::path::PathBuf;
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex, MutexGuard};
 
+use solvis_core::catalog::BodyId;
 use solvis_core::cache::DiskCache;
 use solvis_core::horizons::{HorizonsClient, HorizonsRequest};
 use solvis_core::model::{CacheKey, EphemerisWindow};
+use solvis_core::objdata::{target_matches, BodyMeta};
 use solvis_core::time::JulianDate;
 
-/// One window request enqueued from the main thread.
-pub struct Job {
-    /// Horizons catalog id (spacecraft keep negative ids).
-    pub id: i64,
-    /// Reference frame for the query (`"@10"` = Sun barycentre).
-    pub center: String,
-    /// Requested window start, as a Julian Date.
-    pub start_jd: f64,
-    /// Requested window stop, as a Julian Date.
-    pub stop_jd: f64,
-    /// Horizons `STEP_SIZE` (e.g. `"1d"`, `"1h"`, `"10m"`).
-    pub step: String,
+/// One job enqueued from the main thread.
+pub enum Job {
+    /// An ephemeris-window request: sample a body's trajectory over a JD
+    /// range in a reference frame, with a given `STEP_SIZE`.
+    Window {
+        /// Horizons catalog id (spacecraft keep negative ids).
+        id: i64,
+        /// Reference frame for the query (`"@10"` = Sun barycentre).
+        center: String,
+        /// Requested window start, as a Julian Date.
+        start_jd: f64,
+        /// Requested window stop, as a Julian Date.
+        stop_jd: f64,
+        /// Horizons `STEP_SIZE` (e.g. `"1d"`, `"1h"`, `"10m"`).
+        step: String,
+    },
+    /// An `OBJ_DATA` physical-properties request (M10): radius / axial tilt /
+    /// spin period for one id. Bypasses the window map and the disk cache
+    /// entirely — these answers are small, narrative, and re-fetched on
+    /// demand (the add-by-ID path), so caching them would add a second cache
+    /// format for no real benefit.
+    ObjData {
+        /// Horizons catalog id.
+        id: i64,
+    },
 }
 
 /// Outcome of one job, delivered back to the main thread.
@@ -51,7 +70,17 @@ pub enum JobEvent {
     Ready { id: i64, source: WindowSource },
     /// The job could not be completed (invalid dates, unknown id, network
     /// error, backend unavailable). `message` is human-readable for GDScript.
+    /// Covers *both* job kinds (M10): a refused [`Job::ObjData`] fetch —
+    /// wrong-body resolution or an empty physical block — arrives here too,
+    /// tagged `kind: "window"` on the wire; the GDScript side tells the two
+    /// apart by which pending list the `id` sits in.
     Failed { id: i64, message: String },
+    /// An `OBJ_DATA` fetch completed (M10): the parsed physical metadata for
+    /// `id`. Carries the whole [`BodyMeta`] so the main thread can surface
+    /// name / radius / tilt / spin individually. Validation (target match +
+    /// non-empty response) already happened on the worker thread — see
+    /// `process_obj_data`; refusals arrive as [`JobEvent::Failed`] instead.
+    ObjData { id: i64, meta: BodyMeta },
 }
 
 /// Where a served ephemeris window came from (M9, D76).
@@ -160,10 +189,31 @@ pub fn spawn(cache_dir: PathBuf) -> WorkerHandle {
     WorkerHandle { tx, events, windows, disk }
 }
 
-/// Process one job: shared-map hit → disk hit → fresh fetch. Never panics;
-/// every failure path becomes a `JobEvent::Failed`.
+/// Process one job: dispatch on the [`Job`] kind (M10). Never panics; every
+/// failure path becomes a [`JobEvent::Failed`].
 fn process_job(
     job: &Job,
+    ctx: &WorkerCtx,
+    windows: &Mutex<HashMap<i64, EphemerisWindow>>,
+) -> JobEvent {
+    match job {
+        Job::Window { id, center, start_jd, stop_jd, step } => process_window(
+            *id, center, *start_jd, *stop_jd, step, ctx, windows,
+        ),
+        Job::ObjData { id } => process_obj_data(*id, ctx),
+    }
+}
+
+/// Process one window job: shared-map hit → disk hit → fresh fetch. Never
+/// panics; every failure path becomes a [`JobEvent::Failed`]. (The former
+/// `process_job` body, unchanged — M10 moved it behind the [`Job`] enum so
+/// [`Job::ObjData`] requests can share the worker thread.)
+fn process_window(
+    id: i64,
+    center: &str,
+    start_jd: f64,
+    stop_jd: f64,
+    step: &str,
     ctx: &WorkerCtx,
     windows: &Mutex<HashMap<i64, EphemerisWindow>>,
 ) -> JobEvent {
@@ -171,41 +221,41 @@ fn process_job(
     //    requested range (D33 dedupe — no refetch).
     {
         let map = lock(windows);
-        if let Some(w) = map.get(&job.id) {
-            if w.contains(job.start_jd) && w.contains(job.stop_jd) {
-                return JobEvent::Ready { id: job.id, source: WindowSource::Map };
+        if let Some(w) = map.get(&id) {
+            if w.contains(start_jd) && w.contains(stop_jd) {
+                return JobEvent::Ready { id, source: WindowSource::Map };
             }
         }
     }
 
     // 2) JD → calendar datetime (D32: the live API silently rejects raw JD
     //    strings in START_TIME/STOP_TIME).
-    let start = JulianDate(job.start_jd).to_calendar_dt();
-    let stop = JulianDate(job.stop_jd).to_calendar_dt();
+    let start = JulianDate(start_jd).to_calendar_dt();
+    let stop = JulianDate(stop_jd).to_calendar_dt();
     let (Some(start), Some(stop)) = (start, stop) else {
         return JobEvent::Failed {
-            id: job.id,
+            id,
             message: "window bounds are not valid Julian Dates".into(),
         };
     };
 
-    let req = HorizonsRequest::new(job.id.to_string(), job.center.clone())
+    let req = HorizonsRequest::new(id.to_string(), center)
         .window(start, stop)
-        .step_size(job.step.clone())
+        .step_size(step)
         .as_vectors();
 
     let key = match CacheKey::from_request(&req) {
         Ok(k) => k,
         Err(e) => {
-            return JobEvent::Failed { id: job.id, message: format!("invalid query: {e}") };
+            return JobEvent::Failed { id, message: format!("invalid query: {e}") };
         }
     };
 
     // 3) Disk-cache hit: reuse a persisted window, refresh the shared map.
     if let Some(cache) = &ctx.cache {
         if let Some(w) = cache.load(&key) {
-            lock(windows).insert(job.id, w.clone());
-            return JobEvent::Ready { id: job.id, source: WindowSource::Disk };
+            lock(windows).insert(id, w.clone());
+            return JobEvent::Ready { id, source: WindowSource::Disk };
         }
     }
 
@@ -213,7 +263,7 @@ fn process_job(
     //    report it rather than hanging the job.
     let (Some(rt), Some(client)) = (ctx.rt.as_ref(), ctx.client.as_ref()) else {
         return JobEvent::Failed {
-            id: job.id,
+            id,
             message: "worker backend unavailable (runtime or HTTP client failed to start)".into(),
         };
     };
@@ -225,10 +275,54 @@ fn process_job(
             if let Some(cache) = &ctx.cache {
                 let _ = cache.store(&w.key, &w);
             }
-            lock(windows).insert(job.id, w.clone());
-            JobEvent::Ready { id: job.id, source: WindowSource::Fetch }
+            lock(windows).insert(id, w.clone());
+            JobEvent::Ready { id, source: WindowSource::Fetch }
         }
-        Err(e) => JobEvent::Failed { id: job.id, message: format!("Horizons fetch failed: {e}") },
+        Err(e) => JobEvent::Failed { id, message: format!("Horizons fetch failed: {e}") },
+    }
+}
+
+/// Process one `OBJ_DATA` job (M10): fetch the physical-properties block for
+/// `id` and validate it. No window map / disk cache involvement (see
+/// [`Job::ObjData`]'s docs). Never panics; every failure path becomes a
+/// [`JobEvent::Failed`].
+///
+/// Two validation traps, both found by live probing on 2026-12-29:
+/// - [`target_matches`]: a response header naming a *different* catalog id
+///   means Horizons silently resolved another body — refuse rather than paint
+///   the wrong object. A header-less short form (the Sun) is tolerated:
+///   there is nothing to contradict.
+/// - empty metadata: asteroid 400 (Ducrosa) and Voyager 1 (−31) return a
+///   parseable envelope with no physical block at all — `name` AND
+///   `radius_km()` both absent. Refuse those; a Sun-style short form carries
+///   radius / tilt / spin, so it survives this check. (The Earth–Moon
+///   barycenter, id 3, *does* parse a name — but it is refused upstream at
+///   submit time in `SolvisBackend::request_obj_data`, D70.)
+fn process_obj_data(id: i64, ctx: &WorkerCtx) -> JobEvent {
+    let (Some(rt), Some(client)) = (ctx.rt.as_ref(), ctx.client.as_ref()) else {
+        return JobEvent::Failed {
+            id,
+            message: "worker backend unavailable (runtime or HTTP client failed to start)".into(),
+        };
+    };
+    let req = HorizonsRequest::new(id.to_string(), "@10").with_obj_data();
+    match rt.block_on(client.fetch_obj_meta(&req)) {
+        Ok(meta) => {
+            if !target_matches(&meta, BodyId(id)) {
+                return JobEvent::Failed {
+                    id,
+                    message: "Horizons resolved this id to a different body".into(),
+                };
+            }
+            if meta.name.is_none() && meta.radius_km().is_none() {
+                return JobEvent::Failed {
+                    id,
+                    message: "Horizons reported no physical data for this id".into(),
+                };
+            }
+            JobEvent::ObjData { id, meta }
+        }
+        Err(e) => JobEvent::Failed { id, message: format!("Horizons OBJ_DATA fetch failed: {e}") },
     }
 }
 

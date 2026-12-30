@@ -49,20 +49,32 @@ const ORDER := [SUN, MERCURY, VENUS, EARTH, MOON, MARS, JUPITER, SATURN, URANUS,
 ## J2000 values; phase0 is the mean anomaly at J2000 (radians). The colour
 ## triplets mirror solvis-gdext `color_for()` (D3 procedural palette) so the
 ## mock render is identical to what real data will produce.
+##
+## M10 physical fields (mirrored from the recorded Horizons OBJ_DATA fixtures,
+## ±0.01 h spin precision — the same values `catalog.rs` bakes, so a live
+## refresh never jumps the rendered spin): tilt_deg = axial tilt in degrees
+## (Pluto's fixture reports no obliquity -> 0), spin_hr = sidereal spin period
+## in HOURS, signed (negative = retrograde: Venus and Uranus), texture_key =
+## stem of the Solar System Scope texture in `game/assets/textures/` (CC BY
+## 4.0 — see CREDITS.md; "" where the set has no texture: Pluto, Voyager 1 —
+## those render the palette colour, D3).
 const BODIES := {
 	SUN: {
 		"name": "Sun", "radius_km": 696000.0,
 		"color_r": 1.0, "color_g": 0.85, "color_b": 0.3,
+		"tilt_deg": 7.25, "spin_hr": 609.12, "texture_key": "sun",
 	},
 	MERCURY: {
 		"name": "Mercury", "radius_km": 2439.7,
 		"color_r": 0.7, "color_g": 0.7, "color_b": 0.65,
 		"a_km": 5.79e7, "e": 0.206, "period_days": 87.97, "phase0": 0.5, "incl_deg": 7.0,
+		"tilt_deg": 2.11, "spin_hr": 1407.5122, "texture_key": "mercury",
 	},
 	VENUS: {
 		"name": "Venus", "radius_km": 6051.8,
 		"color_r": 0.9, "color_g": 0.75, "color_b": 0.45,
 		"a_km": 1.082e8, "e": 0.0068, "period_days": 224.7, "phase0": 2.2, "incl_deg": 3.4,
+		"tilt_deg": 177.3, "spin_hr": -5832.54, "texture_key": "venus",
 	},
 	EMB: {
 		"name": "EMB", "radius_km": 6371.0,
@@ -73,42 +85,52 @@ const BODIES := {
 		"name": "Earth", "radius_km": 6371.0,
 		"color_r": 0.3, "color_g": 0.55, "color_b": 1.0,
 		"a_km": 1.496e8, "e": 0.0167, "period_days": 365.256, "phase0": 1.0, "incl_deg": 0.0,
+		"tilt_deg": 23.4392911, "spin_hr": 23.93447, "texture_key": "earth",
 	},
 	MOON: {
 		"name": "Moon", "radius_km": 1737.4,
 		"color_r": 0.8, "color_g": 0.8, "color_b": 0.75,
 		# Geocentric elements (relative to Earth, not heliocentric).
 		"a_km": 384400.0, "e": 0.055, "period_days": 27.32, "phase0": 0.0, "incl_deg": 5.1,
+		"tilt_deg": 6.67, "spin_hr": 655.72, "texture_key": "moon",
 	},
 	MARS: {
 		"name": "Mars", "radius_km": 3389.6,
 		"color_r": 0.9, "color_g": 0.45, "color_b": 0.25,
 		"a_km": 2.28e8, "e": 0.0934, "period_days": 687.0, "phase0": 3.7, "incl_deg": 1.85,
+		"tilt_deg": 25.19, "spin_hr": 24.623, "texture_key": "mars",
 	},
 	JUPITER: {
 		"name": "Jupiter", "radius_km": 69911.0,
 		"color_r": 0.85, "color_g": 0.7, "color_b": 0.5,
 		"a_km": 7.785e8, "e": 0.048, "period_days": 4333.0, "phase0": 5.1, "incl_deg": 1.3,
+		"tilt_deg": 3.13, "spin_hr": 9.9251, "texture_key": "jupiter",
 	},
 	SATURN: {
 		"name": "Saturn", "radius_km": 58232.0,
 		"color_r": 0.95, "color_g": 0.85, "color_b": 0.5,
 		"a_km": 1.4335e9, "e": 0.054, "period_days": 10755.0, "phase0": 0.3, "incl_deg": 2.5,
+		"tilt_deg": 26.73, "spin_hr": 10.6562, "texture_key": "saturn",
 	},
 	URANUS: {
 		"name": "Uranus", "radius_km": 55513.0,
 		"color_r": 0.6, "color_g": 0.85, "color_b": 0.9,
 		"a_km": 2.867e9, "e": 0.047, "period_days": 30680.0, "phase0": 4.4, "incl_deg": 0.77,
+		"tilt_deg": 97.77, "spin_hr": -17.24, "texture_key": "uranus",
 	},
 	NEPTUNE: {
 		"name": "Neptune", "radius_km": 60624.0,
 		"color_r": 0.3, "color_g": 0.4, "color_b": 0.95,
 		"a_km": 4.495e9, "e": 0.011, "period_days": 60190.0, "phase0": 2.9, "incl_deg": 1.77,
+		"tilt_deg": 28.32, "spin_hr": 16.11, "texture_key": "neptune",
 	},
 	PLUTO: {
 		"name": "Pluto", "radius_km": 1188.5,
 		"color_r": 0.75, "color_g": 0.6, "color_b": 0.5,
 		"a_km": 5.906e9, "e": 0.249, "period_days": 90560.0, "phase0": 6.0, "incl_deg": 17.8,
+		# The fixture reports no obliquity for Pluto -> tilt 0 (renders untilted);
+		# the texture set has no Pluto map -> palette colour (D3).
+		"tilt_deg": 0.0, "spin_hr": 153.2934, "texture_key": "",
 	},
 	VOYAGER1: {
 		"name": "Voyager 1", "radius_km": 0.1,
@@ -286,14 +308,37 @@ func window(id: int) -> Dictionary:
 	return d
 
 static func radius_km(id: int) -> float:
-	return BODIES[id]["radius_km"]
+	# M10: guarded for unknown ids — the scene's provider fallbacks reach here
+	# for catalog-external bodies (the OBJ_DATA add-by-ID path); an unguarded
+	# BODIES index would crash the frame instead.
+	var info: Dictionary = BODIES.get(id, {})
+	return float(info.get("radius_km", 0.0))
 
 static func body_name(id: int) -> String:
-	return BODIES[id]["name"]
+	var info: Dictionary = BODIES.get(id, {})
+	return String(info.get("name", "ID %d" % id))
 
 static func color(id: int) -> Color:
-	var info: Dictionary = BODIES[id]
+	var info: Dictionary = BODIES.get(id, {})
+	if info.is_empty():
+		# Unknown id: the external-body palette (mirrors the backend provider's
+		# EXTERNAL_COLOR — the D3 spacecraft green).
+		return Color(0.5, 0.9, 0.5, 1.0)
 	return Color(info["color_r"], info["color_g"], info["color_b"], 1.0)
+
+## M10 physical-field accessors (see the BODIES doc above). All guarded:
+## missing fields read as 0 / "" so every caller stays nil-safe.
+static func texture_key(id: int) -> String:
+	var info: Dictionary = BODIES.get(id, {})
+	return String(info.get("texture_key", ""))
+
+static func axial_tilt_deg(id: int) -> float:
+	var info: Dictionary = BODIES.get(id, {})
+	return float(info.get("tilt_deg", 0.0))
+
+static func spin_period_hr(id: int) -> float:
+	var info: Dictionary = BODIES.get(id, {})
+	return float(info.get("spin_hr", 0.0))
 
 static func has_orbit_line(id: int) -> bool:
 	# The Sun is fixed at the origin; Voyager 1's mock path is an open drift,
@@ -301,4 +346,5 @@ static func has_orbit_line(id: int) -> bool:
 	return id != SUN and id != VOYAGER1
 
 static func orbital_period_days(id: int) -> float:
-	return BODIES[id]["period_days"]
+	var info: Dictionary = BODIES.get(id, {})
+	return float(info.get("period_days", 0.0))

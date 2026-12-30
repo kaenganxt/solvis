@@ -1,6 +1,6 @@
 extends SceneTree
 ## M8 headless verification harness (PLAN.md §8, "Object management UI +
-## spacecraft"). Four groups:
+## spacecraft"). Five groups:
 ##
 ##   (a) mock ephemeris provider — the formalised provider interface
 ##       (PLAN.md §11) against mock_ephemeris.gd: catalog order/view,
@@ -21,9 +21,18 @@ extends SceneTree
 ##       public M8 API surface.
 ##   (d) backend mission-window flow (skipped without the extension):
 ##       lazy session opt-in, add-by-ID through the panel (already-rendered
-##       + 400-trap statuses), panel-driven Fetch with a disk-cache-covered
+##       status; the 400-trap press moved to the END of the group — M10
+##       turns catalog-external add-by-ID into an async OBJ_DATA fetch
+##       whose settle could land after the Earth window's and overwrite
+##       the status), panel-driven Fetch with a disk-cache-covered
 ##       JD range (offline-safe), poll-to-settle, camera focus on success,
 ##       backend-served state after the window lands.
+##   (e) M10 OBJ_DATA physical-data flow (scripted fake, NO network):
+##       add-by-ID on a catalog-external id -> request_obj_data -> poll
+##       drain -> physical_data_settled -> the panel adds (or updates) the
+##       body from the fetched metadata; a failed OBJ_DATA (no physical
+##       data — asteroid 400's real-world outcome) is reported and leaves
+##       no body; fetch_progress stays silent for the OBJ_DATA family.
 ##
 ## Run:  timeout 180 godot --headless --path game --script res://tests/m8_check.gd
 ## Exit code 0 = every check passed.
@@ -55,6 +64,10 @@ func _initialize() -> void:
 
 	# (d) backend mission-window flow (skipped without the extension).
 	await _test_backend_flow()
+
+	# (e) M10 OBJ_DATA physical-data flow (scripted fake — no network, no
+	# extension needed; the fake stands in for the backend session).
+	await _test_objdata_flow()
 
 	print("")
 	print("M8 result: %d passed, %d failed, %d skipped" % [_pass, _fail, _skip])
@@ -184,6 +197,11 @@ func _test_backend_provider() -> void:
 	_check(not bool(m400["found"]), "meta(400) NOT found — the 400-is-an-asteroid trap is caught")
 	var m3: Dictionary = bp.meta(Mock.EMB)
 	_check(not bool(m3["found"]), "meta(3) NOT found — EMB is not a selectable body")
+	# M10/D70: the EMB is a reference point, not a body — the extension
+	# refuses its OBJ_DATA fetch AT SUBMIT (0 enqueued; a live probe showed
+	# its OBJ_DATA would parse a name, so the guard is explicit rather than
+	# relying on the worker's empty-metadata rejection).
+	_check(int(bp.request_obj_data(Mock.EMB)) == 0, "request_obj_data(EMB) refused at submit (D70)")
 	var mnone: Dictionary = bp.meta(999999)
 	_check(not bool(mnone["found"]), "meta(999999) not found")
 
@@ -390,6 +408,9 @@ func _test_scene_panel() -> void:
 		id_edit.text = "400"
 		add_btn.pressed.emit()
 		_check(status.text.find("not found") >= 0, "panel add(400): meta() rejects the asteroid id")
+		# M10: a catalog-external id now kicks off an async OBJ_DATA fetch
+		# instead of dead-ending — the announcement is same-frame deterministic.
+		_check(status.text.find("OBJ_DATA") >= 0, "panel add(400): physical-data fetch announced (M10)")
 	else:
 		id_edit.text = "400"
 		add_btn.pressed.emit()
@@ -429,9 +450,10 @@ func _test_backend_flow() -> void:
 	var id_edit: Variant = ui2.get("_id_edit")
 	var add_btn: Variant = ui2.get("_add_button")
 	var status: Variant = ui2.get("_status_label")
-	id_edit.text = "400"
-	add_btn.pressed.emit()
-	_check(status.text.find("not found") >= 0, "panel add(400): the asteroid id is rejected by meta()")
+	# The 400 asteroid-trap press moved to the END of this group — M10 turns
+	# catalog-external add-by-ID into an async OBJ_DATA fetch whose settle
+	# could land after the Earth window's and overwrite the status (see the
+	# M10 block below).
 	id_edit.text = "301"
 	add_btn.pressed.emit()
 	_check(status.text.find("already rendered") >= 0,
@@ -476,3 +498,171 @@ func _test_backend_flow() -> void:
 		"scene state for Earth comes from the backend session (differs from mock Kepler)")
 	_check(v_units.length() > 1000.0 and v_units.length() < 2000.0,
 		"backend-served Earth sits at ~1500 units (~1.5e8 km, heliocentric)")
+
+	# M10: add-by-ID on a CATALOG-EXTERNAL id (400 — the asteroid trap) now
+	# kicks off an async OBJ_DATA physical-data fetch: meta() says not found,
+	# the panel submits request_obj_data (D30 — the session enqueues, the
+	# scene tracks it, _process drains it), and the settle arrives later as
+	# physical_data_settled. The press runs LAST in this group because the
+	# settle could land at any point (offline: network error; online:
+	# Horizons answers an empty OBJ_DATA for asteroids, which the worker
+	# rejects) and would overwrite the status label the checks above pin.
+	id_edit.text = "400"
+	add_btn.pressed.emit()
+	_check(status.text.find("not found") >= 0, "panel add(400): the asteroid id is rejected by meta()")
+	_check(status.text.find("OBJ_DATA") >= 0, "add(400): physical-data fetch announced (M10)")
+	_check(sys2.pending_objdata_count() == 1, "scene tracks the in-flight OBJ_DATA job")
+
+# --- scripted fake backend session (M10 OBJ_DATA flow) -------------------------
+
+## Stands in for backend_ephemeris_provider.gd against the D30 poll contract
+## (m9's FakeBackend pattern): the panel's add-by-ID runs ensure_backend_provider
+## -> meta / request_obj_data, and the scene's _process drain calls poll_ready /
+## color on the session — the fake settles OBJ_DATA jobs exactly when the test
+## wants. meta() answers found:false for every id (the catalog-external
+## stand-in the add-by-ID path needs); request_obj_data() records the
+## submission and enqueues 1 (the extension's real guard only refuses id 3).
+class ObjDataFake:
+	var queue := [] # pending outcomes, drained by poll_ready() in order
+	var seen_requests := [] # ids passed to request_obj_data()
+
+	func request_obj_data(id: int) -> int:
+		seen_requests.append(id)
+		return 1
+
+	func poll_ready() -> Array:
+		var out := []
+		while not queue.is_empty():
+			out.append(queue.pop_front())
+		return out
+
+	func meta(id: int) -> Dictionary:
+		return {"id": id, "found": false}
+
+	func color(id: int) -> Color:
+		return Color(0.5, 0.9, 0.5, 1.0) # external-body palette (D3)
+
+
+## Counts fetch_progress emissions (M9/D77): the M10 contract is that OBJ_DATA
+## settles NEVER move the progress bar — the counter must stay 0 throughout
+## group (e).
+class ProgressCounter:
+	var n := 0
+
+	func bump(_pending: int) -> void:
+		n += 1
+
+
+# --- (e) M10 OBJ_DATA physical-data flow (scripted fake, no network) -----------
+
+func _test_objdata_flow() -> void:
+	print("--- (e) M10 OBJ_DATA physical-data flow (scripted fake session) ---")
+	var scene_res = load("res://scenes/SolarSystem3D.tscn")
+	if scene_res == null:
+		_check(false, "SolarSystem3D.tscn loads")
+		return
+	var sys3 = scene_res.instantiate() # default mock provider (D49)
+	root.add_child(sys3)
+	await process_frame
+	if sys3.get_body_node(Mock.SUN) == null:
+		sys3.call("_ready") # fallback: build manually if _ready() didn't fire
+	await process_frame
+	if sys3.get_body_node(Mock.SUN) == null:
+		_check(false, "scene builds (Sun node exists)")
+		return
+	var ui3 = sys3.get("_object_ui")
+	var id_edit: Variant = ui3.get("_id_edit")
+	var add_btn: Variant = ui3.get("_add_button")
+	var status: Variant = ui3.get("_status_label")
+
+	# Scripted session injected harness-side (m9's pattern — direct member
+	# assignment on the untyped scene var): ensure_backend_provider() returns
+	# it verbatim (idempotent short-circuit), so the panel's add-by-ID runs
+	# against the fake — no network, no extension needed.
+	var fake := ObjDataFake.new()
+	sys3._backend_provider = fake
+	var counter := ProgressCounter.new()
+	sys3.fetch_progress.connect(counter.bump)
+
+	# --- success: add the body from the fetched metadata -----------------------
+	var probe := 9000001 # fictional catalog-external id
+	id_edit.text = str(probe)
+	add_btn.pressed.emit()
+	_check(status.text.find("not found") >= 0, "add(%d): catalog-external id -> not-found status" % probe)
+	_check(status.text.find("OBJ_DATA") >= 0, "add(%d): physical-data fetch announced (M10)" % probe)
+	_check(fake.seen_requests == [probe], "scene submitted request_obj_data(%d)" % probe)
+	_check(sys3.pending_objdata_count() == 1, "scene tracks the in-flight OBJ_DATA job")
+	_check(sys3.pending_fetch_count() == 0, "OBJ_DATA submissions do NOT touch the window counter")
+
+	# The worker's success wire shape (D30 — lib.rs poll_ready): kind
+	# "objdata" + the parsed physical metadata (nil-safe Option fields).
+	fake.queue.append({
+		"id": probe, "ok": true, "message": "", "kind": "objdata",
+		"source": "fetch",
+		"name": "Test Probe A",
+		"radius_km": 1200.0,
+		"axial_tilt_deg": 12.3,
+		"spin_period_hr": 9.9,
+	})
+	var added := false
+	for i in range(0, 30):
+		await process_frame
+		if sys3.has_body(probe):
+			added = true
+			break
+	_check(added, "OBJ_DATA success settle adds the body (physical_data_settled -> panel)")
+	_check(sys3.get_body_label(probe).text == "Test Probe A", "added body carries the fetched name")
+	_check(status.text.find("Added") >= 0, "status reports the added body")
+	# 1200 km -> 1200/100000 * 50 * 1.0 = 0.6 units (inside the 0.5..100 clamp).
+	var rec = sys3.get("_bodies").get(probe)
+	_check(rec != null and absf(float(rec["radius_units"]) - 0.6) < 0.001,
+		"mesh radius from the fetched radius_km (0.6 units, unclamped)")
+	_check(rec != null and float(rec["spin_hr"]) == 9.9 and float(rec["tilt_deg"]) == 12.3,
+		"body record carries the fetched tilt + spin period")
+	_check(counter.n == 0, "OBJ_DATA settles never emit fetch_progress (M9 bar = windows only)")
+
+	# --- update: a second settle for a rendered id refreshes, not duplicates ----
+	id_edit.text = str(probe)
+	add_btn.pressed.emit()
+	_check(fake.seen_requests == [probe, probe], "add(%d) again: a second OBJ_DATA job is submitted" % probe)
+	fake.queue.append({
+		"id": probe, "ok": true, "message": "", "kind": "objdata",
+		"source": "fetch",
+		"name": "Test Probe A",
+		"radius_km": 2000.0,
+		"axial_tilt_deg": null, # Horizons omitted the fields: nil -> 0.0 (D39)
+		"spin_period_hr": null,
+	})
+	var updated := false
+	for i in range(0, 30):
+		await process_frame
+		if status.text.find("updated") >= 0:
+			updated = true
+			break
+	_check(updated, "second settle updates the rendered body (update_body_from_meta)")
+	rec = sys3.get("_bodies").get(probe)
+	_check(rec != null and absf(float(rec["radius_units"]) - 1.0) < 0.001,
+		"update refreshed the mesh radius (2000 km -> 1.0 units)")
+	_check(rec != null and float(rec["spin_hr"]) == 0.0 and float(rec["tilt_deg"]) == 0.0,
+		"nil tilt/spin in the update clear the body's spin state")
+
+	# --- failure: reported, no body, trackers drained ---------------------------
+	var miss := 9000002 # fictional id whose OBJ_DATA answers nothing
+	id_edit.text = str(miss)
+	add_btn.pressed.emit()
+	_check(status.text.find("not found") >= 0 and status.text.find("OBJ_DATA") >= 0,
+		"add(%d): fetch announced before the failure" % miss)
+	# A FAILED OBJ_DATA arrives as kind "window" (D30 wire shape) — the drain
+	# routes it by pending-list membership (asteroid 400's real-world outcome:
+	# Horizons answers no physical data, the worker rejects the empty metadata).
+	fake.queue.append({"id": miss, "ok": false, "message": "no physical data reported", "kind": "window"})
+	var reported := false
+	for i in range(0, 30):
+		await process_frame
+		if status.text.find("failed") >= 0:
+			reported = true
+			break
+	_check(reported, "failed OBJ_DATA settle is reported (Physical data fetch failed)")
+	_check(not sys3.has_body(miss), "failed OBJ_DATA leaves no body")
+	_check(sys3.pending_objdata_count() == 0, "both settles drained the OBJ_DATA tracker")
+	_check(counter.n == 0, "fetch_progress stayed silent through the whole OBJ_DATA flow")

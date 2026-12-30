@@ -5,10 +5,13 @@ backend (GDExtension), rendering real planetary/moon/spacecraft trajectories fro
 the NASA JPL Horizons API — any time between 1960–2035, real-time or sped up,
 with the camera following any object or free-roaming.
 
-**Status:** milestones M1–M8 complete (core ephemeris pipeline, GDExtension
-adapter, rendering, time system + UI, camera rig, object management). M9
-(robustness) and M10 (polish, texture pass) outstanding. Linux only for now;
-`solvis-core` is kept WASM-safe for a future web path.
+**Status:** milestones M1–M10 complete — core ephemeris pipeline, GDExtension
+adapter, rendering, time system + UI, camera rig, object management, robustness
+(retry/backoff, progress UI), and polish: Solar System Scope texture set
+(CC BY 4.0, `game/assets/textures/` + `CREDITS.md`), axial tilt + spin, Sun
+glow shader, and the display-options HUD (size multiplier, label/orbit
+toggles). Linux only for now; `solvis-core` is kept WASM-safe for a future
+web path.
 
 ## Quick start
 
@@ -31,7 +34,7 @@ with one command: `./scripts/check.sh` — see AGENTS.md §6–§7.
 
 ## Docs
 
-- [`PLAN.md`](PLAN.md) — canonical status file: decisions (D1–D67), Horizons API
+- [`PLAN.md`](PLAN.md) — canonical status file: decisions (D1–D83), Horizons API
   reconnaissance, architecture, milestones, changelog, open items.
 - [`AGENTS.md`](AGENTS.md) — working rules (W1–W3), Godot 4.8 engine quirks,
   hard constraints, build & verification commands. **Read this before changing

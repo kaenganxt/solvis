@@ -26,11 +26,14 @@ extends RefCounted
 ##     disk-cache fallback; a missing window answers `found:false` (Rust
 ##     owns the interpolation between samples — D58, GDScript never
 ##     interpolates).
-##   - Orbit lines are PROVISIONAL here: derived from whatever window is
-##     cached (open polyline, nearest-sample resample). The geocentric
-##     parent wiring the scene's Moon-line logic wants is not in the default
-##     catalog yet — real orbit lines for the backend path are an M9/M10
-##     follow-up. The mock provider stays the default renderer for that.
+##   - Orbit lines (M10): the cached window's OWN samples at native cadence —
+##     whatever STEP_SIZE the fetch used (planets 1 d, moons 1 h, spacecraft
+##     10 m; D58: Rust sampled it, GDScript never interpolates). An open
+##     polyline over the fetched span, not a closed revolution: a mission
+##     window covers the days the user asked for. The scene's provider chain
+##     (_orbit_points) prefers this when a window is cached and falls back to
+##     the mock provider's closed Kepler loops otherwise; the geocentric
+##     parent wiring is still absent from the default catalog.
 
 const LAYER_PLANETS := "planets"
 const LAYER_MOONS := "moons"
@@ -118,6 +121,30 @@ func radius_km(id: int) -> float:
 func is_star(id: int) -> bool:
 	return has(id) and String(_by_id[id]["kind"]) == "star"
 
+# --- M10 physical fields (texture / tilt / spin) -------------------------------
+
+## Texture stem ("sun", "earth", ... — the Solar System Scope set, CC BY 4.0;
+## see game/assets/textures/CREDITS.md). Catalog-external ids answer "" — the
+## scene falls back to the palette colour (D3).
+func texture_key(id: int) -> String:
+	if not has(id):
+		return ""
+	return String(_by_id[id]["texture_key"])
+
+## Axial tilt in degrees from the baked catalog data (Option<f64> -> nil-safe;
+## 0 = none reported, e.g. Pluto). Unknown ids answer 0.
+func axial_tilt_deg(id: int) -> float:
+	if not has(id):
+		return 0.0
+	return float_or_zero(_by_id[id]["axial_tilt_deg"])
+
+## Sidereal spin period in hours, signed (negative = retrograde). Unknown ids
+## answer 0 (no spin applied).
+func spin_period_hr(id: int) -> float:
+	if not has(id):
+		return 0.0
+	return float_or_zero(_by_id[id]["spin_period_hr"])
+
 # --- geometry ----------------------------------------------------------------
 
 ## Kind-based, provisional (see the header note): planets/moons/dwarf planets
@@ -138,28 +165,24 @@ func orbit_parent(id: int) -> int:
 		return -1
 	return int(_by_id[id]["parent_id"])
 
-## Open polyline through the cached window's positions, resampled to `n`
-## nearest samples (km). Empty when no window is cached — the scene skips
-## drawing in that case. Provisional until the orbit-line follow-up (M9/M10).
+## The cached window's OWN samples (M10 — native cadence, replacing the
+## provisional nearest-sample resample): the trajectory exactly as the worker
+## sampled it at the fetch's STEP_SIZE. The `n` resample hint is part of the
+## provider interface and is ignored here — the window's cadence IS the data
+## (D58: Rust samples and interpolates; GDScript never re-samples). Open
+## polyline over the fetched span, not a closed revolution. Empty when no
+## window is cached — the scene's chain falls back to the mock provider's
+## closed loops in that case.
 func orbit_line_points(id: int, n: int) -> PackedVector3Array:
 	var w = window(id)
 	if not bool(w["found"]) or int(w["count"]) < 2:
 		return PackedVector3Array()
-	var times: PackedFloat64Array = w["times"]
 	var states: PackedFloat64Array = w["states"]
 	var count := int(w["count"])
 	var out := PackedVector3Array()
-	out.resize(n)
-	# start_jd/stop_jd arrive nil when unset (D39) — fall back to the sample
-	# range. Explicit annotations: `:=` cannot infer through Variant in this
-	# build (recorded quirk, same class as the M6 controller sites).
-	var t0: float = float(w["start_jd"]) if w["start_jd"] != null else float(times[0])
-	var t1: float = float(w["stop_jd"]) if w["stop_jd"] != null else float(times[count - 1])
-	for i in n:
-		var t := t0 + (t1 - t0) * float(i) / float(n - 1)
-		var k := int(round((t - t0) / maxf(t1 - t0, 1e-9) * float(count - 1)))
-		k = clampi(k, 0, count - 1)
-		out[i] = Vector3(float(states[k * 6]), float(states[k * 6 + 1]), float(states[k * 6 + 2]))
+	out.resize(count)
+	for i in count:
+		out[i] = Vector3(float(states[i * 6]), float(states[i * 6 + 1]), float(states[i * 6 + 2]))
 	return out
 
 # --- layers ------------------------------------------------------------------
@@ -186,6 +209,27 @@ func meta(id: int) -> Dictionary:
 ## Returns the number of jobs enqueued; `poll_ready()` reports outcomes.
 func request_window(ids: Array, t0: float, t1: float, step: String) -> int:
 	return _backend.request_window(ids, t0, t1, step)
+
+## --- M10: physical-data fetch -------------------------------------------------
+
+## OBJ_DATA fetch passthrough (PLAN.md §8 M10). Returns the job id (> 0) or
+## 0 when the extension refuses the id — EMB-3 (the Earth–Moon barycentre)
+## is refused at submit (D70: it is a reference point, not a body, and a
+## live probe showed its OBJ_DATA would parse a name, so the guard is
+## explicit rather than relying on the worker's empty-metadata rejection).
+## The completion arrives through the scene's
+## provider-session poll drain (D30 — never a signal): the event's `kind` is
+## "objdata" on success, "window" on failure (GDScript disambiguates by
+## tracking submitted ids).
+func request_obj_data(id: int) -> int:
+	if not _backend.has_method("request_obj_data"):
+		return 0
+	return int(_backend.call("request_obj_data", id))
+
+## True when this provider can drive an OBJ_DATA fetch (callers gate on this
+## instead of a bare identifier check).
+func supports_obj_data() -> bool:
+	return _backend.has_method("request_obj_data")
 
 ## Drain finished jobs (main thread only, D30): [{id, ok, message, source}] —
 ## call every frame while a fetch is pending (no signals: the worker's Gd<T>

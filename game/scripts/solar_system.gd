@@ -49,6 +49,12 @@ const MockEphemerisProviderScript := preload("res://scripts/mock_ephemeris_provi
 ## a ClassDB.class_exists guard, on first user opt-in.
 const BackendProviderPath := "res://scripts/backend_ephemeris_provider.gd"
 const UiObjectPanelScript := preload("res://scripts/ui_object_panel.gd")
+## M10: the display-options HUD (size multiplier + label/orbit toggles) and
+## the Sun glow shader. Shaders are plain resources (not global script
+## classes), so a preload is safe here — the editor-cache concern that
+## governs the SCRIPT preloads above does not apply.
+const UiDisplayPanelScript := preload("res://scripts/ui_display_panel.gd")
+const SunGlowShader := preload("res://shaders/sun_glow.gdshader")
 
 ## M8: emitted when a mission-window fetch job settles (panel updates its
 ## status readout and focuses the camera on the body when ok). M9: `source`
@@ -60,6 +66,14 @@ signal mission_finished(id: int, ok: bool, message: String, source: String)
 ## M9 (D77): emitted whenever the in-flight mission-window job count changes
 ## (submit + every drain). The object panel's progress indicator follows it.
 signal fetch_progress(pending: int)
+
+## M10: emitted when an OBJ_DATA physical-properties fetch settles (the
+## add-by-ID path for catalog-external ids — PLAN.md §8 M10). `meta` carries
+## {name, radius_km, axial_tilt_deg, spin_period_hr} on success (nil where
+## Horizons reported nothing) and {} on failure; the panel turns it into an
+## add/update or a status message. Like mission_finished this is poll-driven
+## (D30 — the drain in _process emits it; the worker never signals).
+signal physical_data_settled(id: int, ok: bool, message: String, meta: Dictionary)
 
 ## M6 time system: the sim clock + its HUD panel are preloaded the same way —
 ## the global-script-class cache is empty until an editor import pass runs, so
@@ -112,7 +126,11 @@ const LABEL_STANDOFF := 2.0
 ## so the last vertex equals the first (LINE_STRIP seam).
 const ORBIT_SAMPLES := 256
 
-## Rendered body record: id → { node, label, orbit, radius_units, layer }.
+## Rendered body record: id → { node, label, radius_units, label_off, layer,
+## radius_km, tilt_deg, spin_hr, spin_axis, align_basis }. The M10 physical
+## fields (radius_km/tilt/spin) are the RESOLVED inputs (meta dict first,
+## provider second — see the _meta_* accessors), so set_size_multiplier and
+## the spin basis never need the original meta again.
 var _bodies := {}
 var _universe_root: Node3D
 var _orbit_meshes := {} # id -> ImmediateMesh (baked camera-relative; see below)
@@ -135,7 +153,16 @@ var _provider # ephemeris provider (mock_ephemeris_provider.gd by default)
 var _layer_visible := {"planets": true, "moons": true, "spacecraft": true}
 var _backend_provider # backend_ephemeris_provider.gd session — null until first opt-in (D49/D64)
 var _pending_fetches := [] # ids with an in-flight mission-window job (M8 lazy fetch; polled in _process)
+var _pending_objdata := [] # ids with an in-flight OBJ_DATA physical-data job (M10; same drain)
 var _object_ui # UiObjectPanel instance
+## M10 display options (ui_display_panel.gd drives these): a multiplier on
+## the rendered body radii (MIN/MAX clamps stay in force), plus the global
+## label / orbit-line visibility switches — both composed with the per-layer
+## state in set_layer_visible.
+var _display_ui # UiDisplayPanel instance
+var _size_multiplier := 1.0
+var _labels_visible := true
+var _orbits_visible := true
 
 func _init(provider = null) -> void:
 	if provider != null:
@@ -185,6 +212,14 @@ func _ready() -> void:
 	_object_ui.name = "ObjectUI"
 	_object_ui.scene = self
 	add_child(_object_ui)
+	## M10: display-options HUD (size multiplier + label/orbit toggles),
+	## top-right corner — the object panel owns bottom-right (same injection
+	## pattern). Its _sync_widgets() pushes the pinned defaults into this
+	## scene, so the opening frame is identical to the pre-M10 baseline.
+	_display_ui = UiDisplayPanelScript.new()
+	_display_ui.name = "DisplayUI"
+	_display_ui.scene = self
+	add_child(_display_ui)
 
 func _build() -> void:
 	# Root anchor that will track the camera.
@@ -250,10 +285,13 @@ func _build() -> void:
 ## `meta` (M8, default empty): catalog-external bodies (add-by-ID) arrive with
 ## their metadata from the backend session — {name, kind, radius_km, color:
 ## {r,g,b}} — instead of the scene provider's catalog. With a meta supplied,
-## every visual field comes from it; otherwise from the provider. The body's
-## layer is recorded in _bodies (kind-mapped from meta, else provider.layer_of)
-## so the layer toggles apply to it too, and the CURRENT layer visibility is
-## applied at build time (adding to a hidden layer keeps it hidden).
+## every visual field comes from it; otherwise from the provider. M10 extends
+## the meta-first pattern to the physical fields: texture_key / axial_tilt_deg
+## / spin_period_hr (the OBJ_DATA wire shape; nil-safe like radius_km). The
+## body's layer is recorded in _bodies (kind-mapped from meta, else
+## provider.layer_of) so the layer toggles apply to it too, and the CURRENT
+## layer visibility is applied at build time (adding to a hidden layer keeps
+## it hidden).
 func _add_body(id: int, meta: Dictionary = {}) -> void:
 	var mesh := SphereMesh.new()
 	var r := _radius_units(id, meta)
@@ -262,27 +300,63 @@ func _add_body(id: int, meta: Dictionary = {}) -> void:
 	mesh.radial_segments = 32
 	mesh.rings = 16
 
-	var mat := StandardMaterial3D.new()
-	mat.albedo_color = _body_color(id, meta)
+	# Material (M10): textures first — the Solar System Scope set (CC BY 4.0,
+	# game/assets/textures/, keys == texture_key) when the provider/meta names
+	# one that exists on disk; the palette colour (D3) otherwise (Pluto,
+	# Voyager, every catalog-external id). When a texture IS present it
+	# carries the colour, so albedo/body_color go white — the palette tint
+	# multiplied over the map would distort it.
+	#
 	# Shading: in THIS Godot build the shaded-material path receives no light
 	# contribution at all — probe-verified (game/scripts/light_probe.gd, one-off):
 	# a white per-pixel sphere stays black under every OmniLight3D energy /
 	# omni_range / omni_attenuation / position combination, while UNSHADED and
-	# emission render fine. Planets therefore show their palette colour as
-	# UNSHADED albedo (same trick the orbit lines use) instead of relying on
-	# SunLight. If a future build lights shaded materials properly, dropping
-	# this line restores per-pixel shading.
-	mat.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
-	# The Sun additionally emits, for its bright glowing disc.
+	# emission render fine. Planets therefore show their albedo UNSHADED (same
+	# trick the orbit lines use) instead of relying on SunLight. The Sun gets
+	# the glow shader instead (emissive core + fresnel rim, unshaded — the
+	# broken-light-path workaround D52). If a future build lights shaded
+	# materials properly, dropping the shading lines restores per-pixel shading.
+	var mat: Material
+	var tex: Texture2D = _body_texture(id, meta)
 	if _is_star(id, meta):
-		mat.emission_enabled = true
-		mat.emission = _body_color(id, meta)
-		mat.emission_energy_multiplier = 1.0
+		var shader_mat := ShaderMaterial.new()
+		shader_mat.shader = SunGlowShader
+		if tex != null:
+			shader_mat.set_shader_parameter("albedo_texture", tex)
+			shader_mat.set_shader_parameter("body_color", Color(1.0, 1.0, 1.0))
+		else:
+			shader_mat.set_shader_parameter("body_color", _body_color(id, meta))
+		mat = shader_mat
+	else:
+		var std := StandardMaterial3D.new()
+		std.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
+		if tex != null:
+			std.albedo_texture = tex
+			std.albedo_color = Color(1.0, 1.0, 1.0)
+		else:
+			std.albedo_color = _body_color(id, meta)
+		mat = std
+
+	# M10 axial tilt + spin. SphereMesh poles are local +Y (equirectangular
+	# UVs, probe-verified), so the mesh needs a basis mapping local +Y onto
+	# the world spin axis. Convention (documented): the axis is the ecliptic
+	# normal (0,0,1) rotated about +X by the catalog tilt (right-handed); the
+	# sign of the resulting pole direction is a scene convention — a static
+	# scene carries no absolute "toward the Sun" reference — while the SIGN
+	# of spin_period_hr is physical (negative = retrograde: Venus, Uranus;
+	# their tilt>90° + negative spin double-flip self-cancels, no special
+	# case). align_basis = Rx(90° + tilt) does exactly that mapping:
+	# Rx(90°+t)·(0,1,0) = (0, −sin t, cos t) = the spin axis.
+	var tilt_deg: float = _meta_tilt(id, meta)
+	var spin_hr: float = _meta_spin_hr(id, meta)
+	var spin_axis: Vector3 = Basis(Vector3(1.0, 0.0, 0.0), deg_to_rad(tilt_deg)) * Vector3(0.0, 0.0, 1.0)
+	var align_basis: Basis = Basis(Vector3(1.0, 0.0, 0.0), deg_to_rad(90.0 + tilt_deg))
 
 	var node := MeshInstance3D.new()
 	node.name = _body_name(id, meta)
 	node.mesh = mesh
 	node.material_override = mat
+	node.basis = align_basis # _refresh_positions adds the spin rotation on top
 	_universe_root.add_child(node)
 
 	# Label: billboarded text floating above the body ALONG SCREEN UP of the
@@ -290,38 +364,41 @@ func _add_body(id: int, meta: Dictionary = {}) -> void:
 	# 0.64-u text was barely readable on the big planets (Sun 100 u, Jupiter
 	# ~35 u). no_depth_test keeps it visible from every angle (billboard +
 	# depth test used to clip labels inside their own sphere).
+	#
+	# M10: the label is a child of the UNIVERSE ROOT, not of the body node —
+	# body nodes now carry non-identity spin bases, and a child's local
+	# position would be rotated by the parent's basis (the label would orbit
+	# with the spin). _place_labels positions it in root space: body local
+	# position + screen-up × standoff.
 	var label := Label3D.new()
 	label.name = "Label"
 	label.text = _body_name(id, meta)
-	# Text height = font_size × pixel_size, scaled with the body radius
-	# (floor 0.64 u): height = 32 × max(0.02, 0.008 × r) = max(0.64, 0.256 × r).
-	var label_px := maxf(LABEL_MIN_PIXEL_SIZE, float(r) * LABEL_SIZE_PER_RADIUS)
 	label.font_size = LABEL_FONT_SIZE
-	label.pixel_size = label_px
-	var text_h := float(label.font_size) * label_px
 	# Billboard on. This build's Label3D billboard enum is
 	# 0=Disabled, 1=Enabled, 2=Y-Billboard (probe-verified; no named
 	# constants exist for it, so use the literal).
 	label.billboard = 1
 	label.outline_size = 8
 	label.no_depth_test = true
-	# Standoff above the body: radius + max(gap, text height). The DIRECTION
-	# of the offset is screen-up, not a fixed axis (see _place_labels): the
-	# ecliptic normal (+Z) reads "up" only in views aimed with ECLIPTIC_UP
-	# (follow views), while the steep opening framing projects it screen-
-	# DOWN — labels used to sink into the sphere's bottom edge there.
-	var off := r + maxf(LABEL_STANDOFF, text_h)
-	label.position = Vector3(0.0, 0.0, off) # provisional; _place_labels re-aims
-	node.add_child(label)
+	_universe_root.add_child(label)
 
 	var layer := _layer_for(id, meta)
-	_bodies[id] = {
+	var rec: Dictionary = {
 		"node": node,
 		"label": label,
 		"radius_units": r,
-		"label_off": off,
+		"label_off": 0.0, # _apply_radius() below fills it
 		"layer": layer,
+		"radius_km": _meta_radius(id, meta),
+		"tilt_deg": tilt_deg,
+		"spin_hr": spin_hr,
+		"spin_axis": spin_axis,
+		"align_basis": align_basis,
 	}
+	_bodies[id] = rec
+	# Mesh radii + label pixel size + standoff from the rendered radius
+	# (shared with set_size_multiplier / update_body_from_meta).
+	_apply_radius(rec, r)
 	# Layer toggles apply to bodies added at runtime too: honour the current
 	# visibility state right away (all layers default ON — the M5/M7 visual
 	# baseline is untouched unless the user toggles).
@@ -329,13 +406,49 @@ func _add_body(id: int, meta: Dictionary = {}) -> void:
 		node.visible = false
 		label.visible = false
 
-## Rendered radius in units: real km → units, × exaggeration, clamped between
-## MIN_RADIUS_UNITS (spacecraft/tiny moons stay visible) and MAX_RADIUS_UNITS
-## (the Sun must not dwarf the inner orbits). `meta` radius_km may be nil
-## (Option<f64>, D39) — nil/absent reads as 0.0 and clamps to the minimum.
+## Rendered radius in units: real km → units, × exaggeration × the M10 size
+## multiplier, clamped between MIN_RADIUS_UNITS (spacecraft/tiny moons stay
+## visible) and MAX_RADIUS_UNITS (the Sun must not dwarf the inner orbits).
+## `meta` radius_km may be nil (Option<f64>, D39) — nil/absent reads as 0.0
+## and clamps to the minimum.
 func _radius_units(id: int, meta: Dictionary = {}) -> float:
-	var real := _meta_radius(id, meta) / KM_PER_UNIT
-	return minf(maxf(real * SIZE_EXAGGERATION, MIN_RADIUS_UNITS), MAX_RADIUS_UNITS)
+	return _radius_units_km(_meta_radius(id, meta))
+
+func _radius_units_km(km: float) -> float:
+	var real := km / KM_PER_UNIT
+	return clampf(real * SIZE_EXAGGERATION * _size_multiplier, MIN_RADIUS_UNITS, MAX_RADIUS_UNITS)
+
+## Apply a rendered radius (units) to a body record: mesh radii + label pixel
+## size + standoff. Shared by the build path, the M10 size multiplier and the
+## OBJ_DATA update path — one formula, three callers. Text height = font_size
+## × pixel_size, scaled with the body radius (floor 0.64 u): height = 32 ×
+## max(0.02, 0.008 × r) = max(0.64, 0.256 × r) (D73). Standoff above the
+## sphere = radius + max(gap, text height).
+func _apply_radius(rec: Dictionary, r: float) -> void:
+	var mesh: SphereMesh = rec["node"].mesh
+	mesh.radius = r
+	mesh.height = r * 2.0
+	rec["radius_units"] = r
+	var label: Label3D = rec["label"]
+	var label_px := maxf(LABEL_MIN_PIXEL_SIZE, r * LABEL_SIZE_PER_RADIUS)
+	label.pixel_size = label_px
+	var text_h := float(label.font_size) * label_px
+	rec["label_off"] = r + maxf(LABEL_STANDOFF, text_h)
+
+## Texture for the body (M10): the Solar System Scope map keyed by
+## texture_key — game/assets/textures/<key>.jpg (CC BY 4.0, CREDITS.md).
+## "" or a missing file → null: the palette colour is the fallback (D3;
+## Pluto/Voyager have no map in the set, and every catalog-external id
+## answers "" from both providers). load() is cached by ResourceLoader, so
+## rebuilds share one Texture2D per body.
+func _body_texture(id: int, meta: Dictionary) -> Texture2D:
+	var key: String = _texture_key(id, meta)
+	if key == "":
+		return null
+	var path := "res://assets/textures/%s.jpg" % key
+	if not ResourceLoader.exists(path):
+		return null
+	return load(path)
 
 # --- M8 metadata accessors (meta dict first, provider second) ----------------
 
@@ -362,6 +475,33 @@ func _is_star(id: int, meta: Dictionary) -> bool:
 	if meta.has("kind"):
 		return String(meta["kind"]) == "star"
 	return _provider.is_star(id)
+
+# --- M10 physical-field accessors (same meta-first, provider-second pattern) --
+
+func _texture_key(id: int, meta: Dictionary) -> String:
+	if meta.has("texture_key"):
+		return String(meta["texture_key"])
+	return _provider.texture_key(id)
+
+## Axial tilt in degrees. The OBJ_DATA wire field is Option<f64> (D39) —
+## nil reads as 0 (no reported tilt: renders untilted).
+func _meta_tilt(id: int, meta: Dictionary) -> float:
+	if meta.has("axial_tilt_deg"):
+		var v: Variant = meta["axial_tilt_deg"]
+		if v == null:
+			return 0.0
+		return float(v)
+	return _provider.axial_tilt_deg(id)
+
+## Sidereal spin period in hours, signed (negative = retrograde). Same
+## nil-safe wire handling as _meta_tilt; 0 = no spin applied.
+func _meta_spin_hr(id: int, meta: Dictionary) -> float:
+	if meta.has("spin_period_hr"):
+		var v: Variant = meta["spin_period_hr"]
+		if v == null:
+			return 0.0
+		return float(v)
+	return _provider.spin_period_hr(id)
 
 ## Layer of a body: mapped from a meta `kind` (the backend's snake_case kinds)
 ## when one is supplied; else the provider's own layer_of().
@@ -410,6 +550,14 @@ func _add_orbit_line(id: int) -> void:
 ## (decorative, acceptable); the node offset accumulates while the camera
 ## roams and is reset by the next geocentric re-bake.
 ##
+## M10 re-bake hook: a settled mission window carries its OWN samples at
+## native cadence (D58 — the worker sampled it, GDScript never interpolates),
+## so _process re-bakes the line of every body whose window just landed
+## (_orbit_points below prefers those over the scene provider's closed loops;
+## the backend answers empty without a cached window, so everything else
+## keeps its Kepler ellipse). The builder iterates ANY point count — a
+## mission window is a short open polyline, not a closed revolution.
+##
 ## NOTE: this build's ImmediateMesh exposes `clear_surfaces()` (NOT `clear()`,
 ## probe-verified) — and re-running surface_begin/add_vertex/surface_end
 ## without it appends a second surface instead of replacing the first.
@@ -418,10 +566,10 @@ func _rebuild_orbit_line(id: int) -> void:
 	var node: MeshInstance3D = _orbit_nodes[id]
 	mesh.clear_surfaces()
 	node.position = Vector3.ZERO
-	# One full orbital period of samples, closed (first == last).
+	# Orbit samples for this body (M10 provider chain — see below).
 	# Explicit annotations: _provider is untyped, so `:=` cannot infer through
 	# its Variant returns in this build (recorded quirk).
-	var pts: PackedVector3Array = _provider.orbit_line_points(id, ORBIT_SAMPLES + 1)
+	var pts: PackedVector3Array = _orbit_points(id, ORBIT_SAMPLES + 1)
 	# Geocentric orbits are centred on their parent, whose position depends on
 	# the current instant — shift the closed ellipse by the parent's state.
 	var anchor := Vector3.ZERO
@@ -434,6 +582,28 @@ func _rebuild_orbit_line(id: int) -> void:
 		var rel := _to_units_vector(anchor + p) - _camera_units
 		mesh.surface_add_vertex(rel)
 	mesh.surface_end()
+
+## Orbit samples for `id` (M10 provider chain): when a backend session exists
+## AND has a cached window for the id, the window's OWN samples at native
+## cadence — the trajectory exactly as the worker sampled it at the fetch's
+## STEP_SIZE (D58: Rust samples and interpolates; GDScript never re-samples;
+## an open polyline over the fetched span, not a closed revolution).
+## Otherwise the scene provider's closed Kepler loop. The backend provider
+## answers an EMPTY array without a cached window, so the empty-check below
+## also covers "session exists, this id has no window yet" — the mock loop
+## stays for those (the geocentric Moon-line rebuild must never blank it).
+func _orbit_points(id: int, n: int) -> PackedVector3Array:
+	var pts: PackedVector3Array = _provider.orbit_line_points(id, n)
+	# has_method guard (same discipline as request_physical_data's
+	# request_obj_data guard): harness fakes predate the M10 session API,
+	# and a dynamic call into a missing method aborts the whole rebuild
+	# mid-mesh (a blanked orbit line + a surface_end error from the
+	# half-built surface). The real provider always has it.
+	if _backend_provider != null and _backend_provider.has_method("orbit_line_points"):
+		var live: PackedVector3Array = _backend_provider.orbit_line_points(id, n)
+		if not live.is_empty():
+			pts = live
+	return pts
 
 ## f64 km Vector3 → f32 units Vector3.
 func _to_units_vector(km: Vector3) -> Vector3:
@@ -481,12 +651,17 @@ func _shift_orbit_lines(delta: Vector3) -> void:
 		node.position -= delta
 
 ## Place every label at its standoff ALONG SCREEN UP of the active camera
-## (the camera basis's Y column, in world space — body nodes carry identity
-## bases, so local == world direction). Screen-up is right in every view:
-## follow views aim with ECLIPTIC_UP (screen-up ≈ the ecliptic normal), the
-## steep opening framing does not (there +Z projects screen-DOWN, which is
-## why fixed-axis offsets used to sink into the spheres). Fired on every
-## camera move from _on_camera_moved, and once at the end of _build().
+## (the camera basis's Y column, in world space). Screen-up is right in
+## every view: follow views aim with ECLIPTIC_UP (screen-up ≈ the ecliptic
+## normal), the steep opening framing does not (there +Z projects screen-
+## DOWN, which is why fixed-axis offsets used to sink into the spheres).
+##
+## M10: labels are children of the UNIVERSE ROOT, not of the body nodes
+## (body nodes carry spin bases now — a child's local position would be
+## rotated by the parent's basis). The position is therefore composed in
+## root space: the body's local position + screen-up × standoff. Fired on
+## every camera move from _on_camera_moved, at the end of every
+## _refresh_positions (the bodies move), and once at the end of _build().
 func _place_labels() -> void:
 	var cam := active_camera()
 	if cam == null:
@@ -495,7 +670,8 @@ func _place_labels() -> void:
 	for id in _bodies:
 		var rec = _bodies[id] # untyped dict: dynamic access, := cannot infer
 		var label: Label3D = rec["label"]
-		label.position = up * float(rec["label_off"])
+		var node: MeshInstance3D = rec["node"]
+		label.position = node.position + up * float(rec["label_off"])
 
 ## Move the camera to a size-appropriate distance from body `id` (follow
 ## mode): distance = rendered radius × FOCUS_RADIUS_FACTOR, floored at
@@ -529,12 +705,29 @@ func _state_units(id: int) -> Vector3:
 		st = _provider.state_at(id, _jd)
 	return Vector3(st[0] / KM_PER_UNIT, st[1] / KM_PER_UNIT, st[2] / KM_PER_UNIT)
 
-## Recompute every body's camera-relative local position at the current _jd.
+## Recompute every body's camera-relative local position at the current _jd,
+## apply its axial spin, and re-place the labels (they ride the bodies —
+## M10: they are children of the universe root, positioned in root space).
 func _refresh_positions() -> void:
 	for id in _bodies:
 		var rec: Dictionary = _bodies[id]
 		var node: MeshInstance3D = rec["node"]
 		node.position = _state_units(id) - _camera_units
+		# M10 axial spin: one full turn per spin period, around the body's
+		# tilted axis. turns = days elapsed since J2000 / (spin_hr/24) — the
+		# SIGN of spin_period_hr is the spin direction (negative = retrograde:
+		# Venus, Uranus). The f64 turn count folds into [0,1) BEFORE the f32
+		# basis is built, so scrubbing the clock far from J2000 cannot lose
+		# spin precision — a whole turn is the same orientation, so the wrap
+		# is invisible. spin_hr == 0 (no data): the build-time align basis
+		# stays (texture poles on the tilted axis, no rotation).
+		var spin_hr: float = rec["spin_hr"]
+		if spin_hr != 0.0:
+			var turns: float = (_jd - Mock.J2000) * 24.0 / spin_hr
+			var dir: float = 1.0 if spin_hr > 0.0 else -1.0
+			var angle: float = TAU * dir * fposmod(absf(turns), 1.0)
+			node.basis = Basis(rec["spin_axis"], angle) * rec["align_basis"]
+	_place_labels()
 
 ## Public accessor used by the harness / later milestones.
 func get_body_node(id: int) -> MeshInstance3D:
@@ -593,7 +786,10 @@ func catalog_entries() -> Array:
 
 ## Layer visibility toggle (PLAN.md §7: planets default-on; moons; spacecraft).
 ## Hides/shows the bodies of that layer AND their orbit lines; bodies added
-## later honour the state at build time (see _add_body).
+## later honour the state at build time (see _add_body). M10: labels and
+## orbit lines compose the layer state with the GLOBAL display switches
+## (ui_display_panel.gd) — a hidden layer hides them regardless, and a
+## globally-hidden label/orbit stays hidden when its layer is toggled back.
 func set_layer_visible(layer: String, on: bool) -> void:
 	_layer_visible[layer] = on
 	for id in _bodies:
@@ -603,10 +799,61 @@ func set_layer_visible(layer: String, on: bool) -> void:
 		var node: MeshInstance3D = rec["node"]
 		var label: Label3D = rec["label"]
 		node.visible = on
-		label.visible = on
+		label.visible = on and _labels_visible
 		if _orbit_nodes.has(id):
 			var orbit: MeshInstance3D = _orbit_nodes[id]
-			orbit.visible = on
+			orbit.visible = on and _orbits_visible
+
+# --- M10 display options (driven by ui_display_panel.gd) -----------------------
+
+## Size multiplier on every rendered body radius (the display panel's slider):
+## recomputes each mesh's radii and the label sizes/standoffs (MIN/MAX radius
+## clamps stay in force — tiny bodies never vanish, the Sun never dwarfs the
+## inner orbits) and re-places the labels.
+func set_size_multiplier(m: float) -> void:
+	_size_multiplier = maxf(m, 0.01)
+	for id in _bodies:
+		var rec: Dictionary = _bodies[id]
+		_apply_radius(rec, _radius_units_km(float(rec["radius_km"])))
+	_place_labels()
+
+## Global label visibility (composed with the per-layer state above).
+func set_labels_visible(on: bool) -> void:
+	_labels_visible = on
+	for id in _bodies:
+		var rec: Dictionary = _bodies[id]
+		var label: Label3D = rec["label"]
+		label.visible = on and bool(_layer_visible.get(String(rec["layer"]), true))
+
+## Global orbit-line visibility (composed with the per-layer state above).
+func set_orbits_visible(on: bool) -> void:
+	_orbits_visible = on
+	for id in _orbit_nodes:
+		var orbit: MeshInstance3D = _orbit_nodes[id]
+		var rec = _bodies.get(id) # every orbit id is a rendered body
+		var layer: String = ""
+		if rec != null:
+			layer = String(rec["layer"])
+		orbit.visible = on and bool(_layer_visible.get(layer, true))
+
+## Refresh an already-rendered body from an OBJ_DATA settle (M10 — the
+## add/update split the object panel drives): mesh radius from the fresh
+## radius_km (nil -> MIN clamp, D39), spin fields from the fresh tilt/period,
+## label size/standoff recomputed. False when the id is not rendered (the
+## panel adds the body instead).
+func update_body_from_meta(id: int, meta: Dictionary) -> bool:
+	var rec = _bodies.get(id) # untyped: null for unknown ids is legal here
+	if rec == null:
+		return false
+	_apply_radius(rec, _radius_units(id, meta))
+	var tilt: float = _meta_tilt(id, meta)
+	var spin: float = _meta_spin_hr(id, meta)
+	rec["tilt_deg"] = tilt
+	rec["spin_hr"] = spin
+	rec["spin_axis"] = Basis(Vector3(1.0, 0.0, 0.0), deg_to_rad(tilt)) * Vector3(0.0, 0.0, 1.0)
+	rec["align_basis"] = Basis(Vector3(1.0, 0.0, 0.0), deg_to_rad(90.0 + tilt))
+	_place_labels()
+	return true
 
 ## Add a catalog-external body (add-by-ID flow): `meta` carries {name, kind,
 ## radius_km, color: {r,g,b}} from the backend session; visuals come from the
@@ -656,23 +903,88 @@ func request_mission_window(id: int, t0: float, t1: float, step: String) -> int:
 func pending_fetch_count() -> int:
 	return _pending_fetches.size()
 
+## Submit a non-blocking OBJ_DATA physical-properties fetch (radius / axial
+## tilt / spin period) for `id` — M10's add-by-ID path for catalog-external
+## bodies (PLAN.md §8 M10). Returns the number of jobs enqueued (1) or 0 when
+## nothing could be submitted: no backend session, a session without the
+## method (harness fakes — m9's FakeBackend predates M10), or the extension
+## refusing the id (the Earth–Moon barycentre, id 3 — D70: a reference point,
+## not a body; its OBJ_DATA *does* parse a name, so the guard is explicit at
+## submit, not a worker-side rejection). The job is tracked in
+## _pending_objdata and drained in _process() alongside the mission-window
+## jobs (D30 — poll, never signal); the settle arrives as
+## physical_data_settled(id, ok, message, meta).
+func request_physical_data(id: int) -> int:
+	if _backend_provider == null:
+		return 0
+	if not _backend_provider.has_method("request_obj_data"):
+		return 0
+	var n: int = int(_backend_provider.request_obj_data(id))
+	if n > 0:
+		_pending_objdata.append(id)
+	return n
+
+## Number of OBJ_DATA physical-data jobs in flight (M10; harnesses read this
+## to watch the drain).
+func pending_objdata_count() -> int:
+	return _pending_objdata.size()
+
 ## Drain finished fetch jobs every frame (main thread only, D30 — the worker's
 ## Gd<T> is !Send, results cross threads through the shared window map; there
 ## are no signals). Idle cost is one null/empty check per frame. M9: the
 ## settled-job dict's `source` key rides along into mission_finished, and the
-## in-flight count re-emits fetch_progress after every non-empty drain.
+## mission-window in-flight count re-emits fetch_progress after every drain
+## that saw a window job.
+##
+## M10: the settled-job dict carries `kind` — "window" (the default for
+## harness fakes that omit it) vs "objdata" (a SUCCESSFUL OBJ_DATA settle,
+## carrying name/radius_km/axial_tilt_deg/spin_period_hr). A FAILED OBJ_DATA
+## job arrives as kind "window" (D30 wire shape) — the pending lists tell the
+## two families apart. OBJ_DATA settles emit physical_data_settled and NEVER
+## fetch_progress (the M9 progress bar tracks mission windows only); a landed
+## window re-bakes the body's orbit line from the window's native-cadence
+## samples when it has one (see _orbit_points).
 func _process(_delta: float) -> void:
-	if _backend_provider == null or _pending_fetches.is_empty():
+	if _backend_provider == null or (_pending_fetches.is_empty() and _pending_objdata.is_empty()):
 		return
 	var results: Array = _backend_provider.poll_ready()
 	if results.is_empty():
 		return
+	var saw_window := false
 	for r in results:
 		var id: int = int(r["id"])
 		var ok: bool = bool(r["ok"])
 		var msg: String = String(r["message"])
 		# `source` may be absent (faked sessions in harnesses) — "".
 		var src: String = String(r.get("source", ""))
+		var kind: String = String(r.get("kind", "window"))
+		if kind == "objdata":
+			_pending_objdata.erase(id) # no-op when the id is not tracked
+			# The physical metadata rides along (nil where Horizons reported
+			# nothing — Option<f64>, D39; the scene clamps nil radius).
+			var meta: Dictionary = {
+				"name": String(r.get("name", "")),
+				"radius_km": r.get("radius_km"),
+				"axial_tilt_deg": r.get("axial_tilt_deg"),
+				"spin_period_hr": r.get("spin_period_hr"),
+			}
+			physical_data_settled.emit(id, ok, msg, meta)
+			continue
+		if _pending_objdata.has(id):
+			# A FAILED OBJ_DATA job (kind "window", id sits in the objdata
+			# pending list — the wire shape carries no failure kind).
+			_pending_objdata.erase(id)
+			physical_data_settled.emit(id, false, msg, {})
+			continue
 		_pending_fetches.erase(id) # no-op when the id is not tracked
 		mission_finished.emit(id, ok, msg, src)
-	fetch_progress.emit(_pending_fetches.size())
+		# M10: a landed window re-bakes the orbit line from the window's OWN
+		# native-cadence samples (open polyline over the fetched span) when
+		# this body has one.
+		if ok and _orbit_nodes.has(id):
+			_rebuild_orbit_line(id)
+		saw_window = true
+	# fetch_progress tracks the mission-window count ONLY (M9/D77): OBJ_DATA
+	# settles never emit it — the m9 gate pins exactly 3 submits + 3 drains.
+	if saw_window:
+		fetch_progress.emit(_pending_fetches.size())

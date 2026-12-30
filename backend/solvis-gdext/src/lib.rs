@@ -279,7 +279,7 @@ impl SolvisBackend {
             // GDScript passes plain ints; a strict i64 extraction skips
             // anything that is not an integer (logged as a skipped id).
             if let Ok(id) = v.try_to::<i64>() {
-                let job = Job {
+                let job = Job::Window {
                     id,
                     center: center.clone(),
                     start_jd: t0,
@@ -294,14 +294,43 @@ impl SolvisBackend {
         submitted
     }
 
+    /// Enqueue a non-blocking `OBJ_DATA` physical-properties fetch for one id
+    /// (M10): radius / axial tilt / spin period, outside any window or cache
+    /// path. The outcome arrives through [`Self::poll_ready`] as a `kind:
+    /// "objdata"` event carrying `name` / `radius_km` / `axial_tilt_deg` /
+    /// `spin_period_hr` (nil where Horizons reported nothing). Returns 1 when
+    /// the job was enqueued, 0 when refused: the Earth–Moon barycenter (id 3)
+    /// is a reference point, not a body — D70 keeps it out of every
+    /// selectable path, and a live probe showed its OBJ_DATA response *does*
+    /// parse a name ("Earth-Moon Barycenter (3)"), so the guard must be
+    /// explicit rather than relying on the worker's empty-metadata rejection.
+    /// Other refusals (wrong-body resolution, no physical data — e.g.
+    /// asteroid 400) arrive later as a `poll_ready()` failure for this id.
+    #[func]
+    pub fn request_obj_data(&self, id: i64) -> i32 {
+        if id == BodyId::EMB.0 {
+            return 0;
+        }
+        let job = Job::ObjData { id };
+        i32::from(self.worker.submit(job))
+    }
+
     /// Drain the worker's finished-job queue (main thread only, D30). Each
-    /// event becomes `{id, ok, message, source}`; `ok=true` means the window
-    /// is now in the shared map (served from the map, the disk cache, or a
-    /// fresh fetch), `ok=false` carries a human-readable `message`. `source`
-    /// (M9, D76) says where a ready window came from — `"map"` (dedupe hit),
-    /// `"disk"` (offline cache serve), `"fetch"` (live) — and is `""` on
-    /// failures. Call this every frame (or on a timer) to learn when
-    /// requested windows are ready.
+    /// event becomes a dict tagged with `kind` (M10): `"window"` for
+    /// ephemeris outcomes — `{id, kind, ok, message, source}`, where `ok=true`
+    /// means the window is now in the shared map (served from the map, the
+    /// disk cache, or a fresh fetch) and `ok=false` carries a human-readable
+    /// `message`; `source` (M9, D76) says where a ready window came from —
+    /// `"map"` (dedupe hit), `"disk"` (offline cache serve), `"fetch"` (live)
+    /// — and is `""` on failures. `"objdata"` events carry the parsed
+    /// physical metadata instead: `{id, kind, ok, message, source, name,
+    /// radius_km, axial_tilt_deg, spin_period_hr}` — `name` is `""` when
+    /// Horizons reported none (short-form responses), the three floats are
+    /// nil where the response omitted them, and `source` is always `"fetch"`
+    /// (OBJ_DATA answers are never cached). A *failed* OBJ_DATA job arrives
+    /// as `kind: "window"` with `ok=false` + `message` — the GDScript side
+    /// tells it apart by which pending list the `id` sits in. Call this every
+    /// frame (or on a timer) to learn when requested jobs are ready.
     #[func]
     pub fn poll_ready(&self) -> VarArray {
         let mut out = VarArray::new();
@@ -312,15 +341,34 @@ impl SolvisBackend {
                 // so the cloned `window` here is redundant — report status only.
                 JobEvent::Ready { id, source } => {
                     d.set("id", id);
+                    d.set("kind", "window");
                     d.set("ok", true);
                     d.set("message", "");
                     d.set("source", source.as_str());
                 }
                 JobEvent::Failed { id, message } => {
                     d.set("id", id);
+                    d.set("kind", "window");
                     d.set("ok", false);
                     d.set("message", message.as_str());
                     d.set("source", "");
+                }
+                JobEvent::ObjData { id, meta } => {
+                    // Copy the scalars out first, then move the name last —
+                    // nothing may borrow `meta` after its field is moved.
+                    let radius = meta.radius_km();
+                    let tilt = meta.obliquity_deg;
+                    let spin = meta.spin_period_hr();
+                    let name = meta.name.unwrap_or_default();
+                    d.set("id", id);
+                    d.set("kind", "objdata");
+                    d.set("ok", true);
+                    d.set("message", "");
+                    d.set("source", "fetch");
+                    d.set("name", name.as_str());
+                    d.set("radius_km", &opt_f64(radius));
+                    d.set("axial_tilt_deg", &opt_f64(tilt));
+                    d.set("spin_period_hr", &opt_f64(spin));
                 }
             }
             out.push(&d);

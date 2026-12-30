@@ -128,6 +128,33 @@ impl Body {
     }
 }
 
+/// A catalog entry with its physical fields pre-baked from `OBJ_DATA` (M10).
+///
+/// Same shape as [`Body::new`], but radius / axial tilt / spin period are
+/// filled from the recorded Horizons fixtures instead of staying `None`
+/// until a fetch — the catalog is usable offline, and the visualiser gets
+/// real radii / tilts / spins with no network round-trip. The values are
+/// mirrored from the fixtures at ±0.01 h spin precision, so a live
+/// [`Body::apply_obj_data`] refresh (which only fills or refreshes, never
+/// blanks — see its docs) overwrites them with effectively the same numbers
+/// and the rendered spin phase never jumps. Pluto reports no obliquity, so
+/// its tilt stays `None`; Venus and Uranus report retrograde (negative)
+/// spin periods, preserved with their sign.
+fn baked_body(
+    id: BodyId,
+    name: impl Into<String>,
+    kind: BodyKind,
+    radius_km: f64,
+    axial_tilt_deg: Option<f64>,
+    spin_period_hr: Option<f64>,
+) -> Body {
+    let mut body = Body::new(id, name, kind);
+    body.radius_km = Some(radius_km);
+    body.axial_tilt_deg = axial_tilt_deg;
+    body.spin_period_hr = spin_period_hr;
+    body
+}
+
 /// A collection of bodies keyed by their Horizons id, plus a name lookup.
 #[derive(Debug, Clone, Default)]
 pub struct Catalog {
@@ -179,19 +206,25 @@ impl Catalog {
     /// a reference point, not a body, so it is never selectable/renderable —
     /// `meta(3)` reports `found:false` and the add-by-ID path refuses it too.
     /// The [`BodyId::EMB`] constant stays (objdata tests / MB catalog use it).
+    ///
+    /// Physical fields (radius / axial tilt / spin period) are baked from the
+    /// recorded `OBJ_DATA` fixtures via [`baked_body`] — see its docs for the
+    /// refresh-safety argument. The values below were cross-checked against
+    /// the fixtures in `solvis-core/fixtures/` and a live `solvis-cli obj`
+    /// run on 2026-12-29.
     pub fn default_planetary() -> Self {
         let mut c = Catalog::new();
-        c.insert(Body::new(BodyId::SUN, "Sun", BodyKind::Star));
-        c.insert(Body::new(BodyId::MERCURY, "Mercury", BodyKind::Planet));
-        c.insert(Body::new(BodyId::VENUS, "Venus", BodyKind::Planet));
-        c.insert(Body::new(BodyId::EARTH, "Earth", BodyKind::Planet));
-        c.insert(Body::new(BodyId::MOON, "Moon", BodyKind::Moon));
-        c.insert(Body::new(BodyId::MARS, "Mars", BodyKind::Planet));
-        c.insert(Body::new(BodyId::JUPITER, "Jupiter", BodyKind::Planet));
-        c.insert(Body::new(BodyId::SATURN, "Saturn", BodyKind::Planet));
-        c.insert(Body::new(BodyId::URANUS, "Uranus", BodyKind::Planet));
-        c.insert(Body::new(BodyId::NEPTUNE, "Neptune", BodyKind::Planet));
-        c.insert(Body::new(BodyId::PLUTO, "Pluto", BodyKind::DwarfPlanet));
+        c.insert(baked_body(BodyId::SUN, "Sun", BodyKind::Star, 695700.0, Some(7.25), Some(609.12)));
+        c.insert(baked_body(BodyId::MERCURY, "Mercury", BodyKind::Planet, 2439.4, Some(2.11), Some(1407.5122)));
+        c.insert(baked_body(BodyId::VENUS, "Venus", BodyKind::Planet, 6051.84, Some(177.3), Some(-5832.54)));
+        c.insert(baked_body(BodyId::EARTH, "Earth", BodyKind::Planet, 6371.01, Some(23.4392911), Some(23.93447)));
+        c.insert(baked_body(BodyId::MOON, "Moon", BodyKind::Moon, 1737.53, Some(6.67), Some(655.72)));
+        c.insert(baked_body(BodyId::MARS, "Mars", BodyKind::Planet, 3389.92, Some(25.19), Some(24.623)));
+        c.insert(baked_body(BodyId::JUPITER, "Jupiter", BodyKind::Planet, 69911.0, Some(3.13), Some(9.9251)));
+        c.insert(baked_body(BodyId::SATURN, "Saturn", BodyKind::Planet, 58232.0, Some(26.73), Some(10.6562)));
+        c.insert(baked_body(BodyId::URANUS, "Uranus", BodyKind::Planet, 25362.0, Some(97.77), Some(-17.24)));
+        c.insert(baked_body(BodyId::NEPTUNE, "Neptune", BodyKind::Planet, 24624.0, Some(28.32), Some(16.11)));
+        c.insert(baked_body(BodyId::PLUTO, "Pluto", BodyKind::DwarfPlanet, 1188.3, None, Some(153.2934)));
         c
     }
 
@@ -255,6 +288,31 @@ mod tests {
             obliquity_deg: None,
         };
         assert!(!cat.apply_obj_data(BodyId::VOYAGER_1, &meta), "spacecraft not in planetary set");
+    }
+
+    #[test]
+    fn default_planetary_bakes_physical_fields() {
+        // M10: the catalog ships with OBJ_DATA-derived radii / tilts / spins
+        // baked in (mirrored from the fixtures at ±0.01 h spin precision), so
+        // the visualiser renders real sizes offline and a live refresh never
+        // jumps the spin phase.
+        let cat = Catalog::default_planetary();
+        let jup = cat.get(BodyId::JUPITER).expect("baked");
+        assert_eq!(jup.radius_km, Some(69_911.0));
+        assert_eq!(jup.axial_tilt_deg, Some(3.13));
+        assert!((9.90..9.95).contains(&jup.spin_period_hr.expect("baked spin")));
+        let earth = cat.get(BodyId::EARTH).expect("baked");
+        assert_eq!(earth.radius_km, Some(6_371.01));
+        assert_eq!(earth.axial_tilt_deg, Some(23.4392911));
+        assert!(earth.spin_period_hr.expect("baked spin") > 23.9);
+        // Venus and Uranus report retrograde spin periods — sign preserved.
+        assert!(cat.get(BodyId::VENUS).expect("baked").spin_period_hr.expect("baked") < 0.0);
+        assert!(cat.get(BodyId::URANUS).expect("baked").spin_period_hr.expect("baked") < 0.0);
+        // Pluto reports no obliquity in its OBJ_DATA block.
+        assert!(cat.get(BodyId::PLUTO).expect("baked").axial_tilt_deg.is_none());
+        // Every planetary body carries a radius — the visualiser's nil-radius
+        // clamp only ever kicks in for catalog-external ids.
+        assert!(cat.iter().all(|b| b.radius_km.is_some()));
     }
 
     #[test]

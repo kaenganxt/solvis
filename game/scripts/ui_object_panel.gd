@@ -21,7 +21,11 @@ class_name UiObjectPanel
 ##                      SolvisBackend.new() spawns the Horizons worker, so
 ##                      the scene never constructs it implicitly). With the
 ##                      extension absent the panel reports "backend
-##                      unavailable" instead of crashing.
+##                      unavailable" instead of crashing. M10: a
+##                      catalog-EXTERNAL id (found:false) now kicks off an
+##                      async OBJ_DATA physical-data fetch (scene tracks +
+##                      polls, D30) and the body is added/updated from the
+##                      fetched metadata via physical_data_settled.
 ##   - mission window   start-JD + days LineEdits + step OptionButton
 ##                      ("1d"/"1h"/"10m" — the backend StepPolicy ladder) +
 ##                      Fetch button. Submits a non-blocking request_window
@@ -91,8 +95,11 @@ func _ready() -> void:
 	# signals exist: the backend's Gd<T> is !Send). M9: fetch_progress drives
 	# the indeterminate progress bar; mission_finished carries the window's
 	# `source` so a disk-cache serve is distinguishable from a live fetch.
+	# M10: physical_data_settled carries OBJ_DATA outcomes (the add-by-ID
+	# path for catalog-external ids).
 	scene.mission_finished.connect(_on_mission_finished)
 	scene.fetch_progress.connect(_on_fetch_progress)
+	scene.physical_data_settled.connect(_on_physical_data_settled)
 
 ## Keep the panel's BOTTOM edge pinned to the viewport bottom even when a long
 ## status message wraps to many lines. A bottom-anchored container grows
@@ -318,7 +325,17 @@ func _on_add_pressed() -> void:
 	# reminds that the Moon is 301.
 	var m: Dictionary = bp.meta(id)
 	if not bool(m["found"]):
-		_status_label.text = "ID %d not found in the backend catalog." % id
+		# M10: a catalog-EXTERNAL id — the catalog knows nothing about it, but
+		# Horizons' OBJ_DATA may still report physical data (small bodies,
+		# comets, spacecraft). Request it asynchronously (D30: the scene tracks
+		# + polls; the outcome arrives as physical_data_settled and the body
+		# is then added from the fetched metadata). A refusal (0 — e.g. the
+		# EMB, D70) or a session without the method keeps the plain message.
+		var n: int = scene.request_physical_data(id)
+		if n > 0:
+			_status_label.text = "ID %d not found in the backend catalog — fetching its physical data (OBJ_DATA)…" % id
+		else:
+			_status_label.text = "ID %d not found in the backend catalog." % id
 		return
 	# Wire shape into the scene: {name, kind, radius_km, color: {r,g,b}}.
 	# radius_km may be nil (Option<f64>, D39) — the scene clamps nil to 0.
@@ -401,3 +418,39 @@ func _on_mission_finished(id: int, ok: bool, message: String, source: String) ->
 			_status_label.text = "Live update failed for ID %d (%s) — the body still uses its cached window." % [id, message]
 		else:
 			_status_label.text = "Fetch failed for ID %d: %s" % [id, message]
+
+# --- M10: OBJ_DATA physical-data settle -----------------------------------------
+
+## The scene's poll drain announces OBJ_DATA outcomes (D30 — poll, never
+## signal). On success: add the body — or UPDATE it when the id is already
+## rendered (fresh radius / tilt / spin). The meta carries no `kind` (the
+## provider decides the layer) and no color: the name falls back to "ID %d"
+## when Horizons reported none (short-form responses), and the color is the
+## backend palette's external-body green. On failure: report — the id stays
+## unrendered (or keeps its previous visuals).
+func _on_physical_data_settled(id: int, ok: bool, message: String, meta: Dictionary) -> void:
+	if not ok:
+		_status_label.text = "Physical data fetch failed for ID %d: %s" % [id, message]
+		return
+	var bp = scene.backend_provider()
+	var name: String = String(meta.get("name", ""))
+	if name == "":
+		name = "ID %d" % id
+	var color: Color = Color(0.5, 0.9, 0.5, 1.0) # external-body palette (D3)
+	if bp != null:
+		color = bp.color(id)
+	var add_meta: Dictionary = {
+		"name": name,
+		"radius_km": meta.get("radius_km"), # nil-safe (D39): the scene clamps
+		"color": {"r": color.r, "g": color.g, "b": color.b}, # D37 wire shape
+		"axial_tilt_deg": meta.get("axial_tilt_deg"),
+		"spin_period_hr": meta.get("spin_period_hr"),
+	}
+	if scene.update_body_from_meta(id, add_meta):
+		_status_label.text = "Physical data updated for ID %d (%s)." % [id, name]
+	elif scene.add_body_from_meta(id, add_meta):
+		var radius_km: Variant = meta.get("radius_km")
+		if radius_km != null:
+			_status_label.text = "Added %s (id %d) — radius %.0f km from OBJ_DATA; request a mission window to animate it." % [name, id, float(radius_km)]
+		else:
+			_status_label.text = "Added %s (id %d) from OBJ_DATA (no radius reported); request a mission window to animate it." % [name, id]

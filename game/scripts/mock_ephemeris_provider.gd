@@ -14,6 +14,9 @@ extends RefCounted
 ##               color(id)                   -> Color
 ##               radius_km(id)               -> float
 ##               is_star(id)                 -> bool
+##               texture_key(id)             -> String  (M10; "" = no texture)
+##               axial_tilt_deg(id)          -> float   (M10; 0 = none reported)
+##               spin_period_hr(id)          -> float   (M10; signed, 0 = no spin)
 ##   geometry    has_orbit_line(id)          -> bool
 ##               is_geocentric(id)           -> bool
 ##               orbit_parent(id)            -> int (-1 when the body has none)
@@ -96,6 +99,21 @@ func radius_km(id: int) -> float:
 
 func is_star(id: int) -> bool:
 	return id == MockScript.SUN
+
+# --- M10 physical fields (texture / tilt / spin) -------------------------------
+
+## Texture stem for the body ("" = the set has no map for it — the scene falls
+## back to the palette colour, D3). Unknown ids answer "" (never crash).
+func texture_key(id: int) -> String:
+	return MockScript.texture_key(id)
+
+## Axial tilt in degrees (0 = none reported — renders untilted). Signed spin
+## period in hours (negative = retrograde; Venus and Uranus).
+func axial_tilt_deg(id: int) -> float:
+	return MockScript.axial_tilt_deg(id)
+
+func spin_period_hr(id: int) -> float:
+	return MockScript.spin_period_hr(id)
 
 # --- geometry ----------------------------------------------------------------
 
