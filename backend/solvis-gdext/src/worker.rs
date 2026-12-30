@@ -10,7 +10,11 @@
 //!   Two job kinds share the one thread (M10): [`Job::Window`] ephemeris
 //!   fetches (the M5–M9 workhorse, map/disk-cached) and [`Job::ObjData`]
 //!   physical-properties fetches (uncached — small narrative responses
-//!   re-fetched on demand by the add-by-ID path).
+//!   re-fetched on demand by the add-by-ID path). A third kind rides the
+//!   same thread (D85): [`Job::MbCatalog`] fetches the full `COMMAND=MB`
+//!   major-bodies listing once per session and persists it to the disk
+//!   cache, so the object panel's search-as-you-type can cover every
+//!   Horizons body — a later request serves straight from disk, offline.
 //! - The main thread drains events via `WorkerHandle::drain_events` (surfaced
 //!   to GDScript as `poll_ready()`). No cross-thread signal emission.
 //! - A shared in-memory window map (`HashMap<i64, EphemerisWindow>`, latest
@@ -27,6 +31,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use solvis_core::catalog::BodyId;
 use solvis_core::cache::DiskCache;
 use solvis_core::horizons::{HorizonsClient, HorizonsRequest};
+use solvis_core::mbcatalog::{load_mb_catalog, parse_mb_catalog, store_mb_catalog, MbEntry};
 use solvis_core::model::{CacheKey, EphemerisWindow};
 use solvis_core::objdata::{target_matches, BodyMeta};
 use solvis_core::time::JulianDate;
@@ -56,6 +61,13 @@ pub enum Job {
         /// Horizons catalog id.
         id: i64,
     },
+    /// A full `COMMAND=MB` major-bodies listing request (D85): the
+    /// authoritative id↔name table behind the object panel's
+    /// search-as-you-type. Disk-cached under a FIXED file name (the listing
+    /// is near-static — no TTL, no per-query key): the first request fetches
+    /// and persists, every later one (this session or a restart) serves
+    /// from disk without network.
+    MbCatalog,
 }
 
 /// Outcome of one job, delivered back to the main thread.
@@ -81,6 +93,16 @@ pub enum JobEvent {
     /// non-empty response) already happened on the worker thread — see
     /// `process_obj_data`; refusals arrive as [`JobEvent::Failed`] instead.
     ObjData { id: i64, meta: BodyMeta },
+    /// The MB listing is available (D85) — from the disk cache or a fresh
+    /// fetch, either way the whole listing rides along (827 rows as of
+    /// 2026-12; the wire builder in `lib.rs` drops the D70 reference
+    /// points). Carries no body id: on the wire these events are tagged
+    /// `kind: "mb"` and GDScript routes them by kind, never by id.
+    MbCatalog { entries: Vec<MbEntry> },
+    /// The MB listing job failed (D85): network error or a response that
+    /// is not an MB listing. `message` is human-readable for GDScript; the
+    /// search stays on the local catalog.
+    MbFailed { message: String },
 }
 
 /// Where a served ephemeris window came from (M9, D76).
@@ -154,6 +176,15 @@ impl WorkerHandle {
     pub fn disk_window(&self, id: i64) -> Option<EphemerisWindow> {
         self.disk.as_ref().and_then(|c| c.load_latest_for_id(id))
     }
+
+    /// Synchronous read of the persisted MB listing (D85): the full
+    /// `COMMAND=MB` table from a previous session's disk cache, or `None`
+    /// when it was never cached / the cache is unavailable. Main-thread
+    /// safe — the same pattern as [`Self::disk_window`] (the state_at disk
+    /// fallback); the file is small and the read is one-shot, not per-frame.
+    pub fn disk_mb_entries(&self) -> Option<Vec<MbEntry>> {
+        self.disk.as_ref().and_then(|c| load_mb_catalog(c))
+    }
 }
 
 /// Spawn the worker thread and return its handle.
@@ -189,8 +220,8 @@ pub fn spawn(cache_dir: PathBuf) -> WorkerHandle {
     WorkerHandle { tx, events, windows, disk }
 }
 
-/// Process one job: dispatch on the [`Job`] kind (M10). Never panics; every
-/// failure path becomes a [`JobEvent::Failed`].
+/// Process one job: dispatch on the [`Job`] kind (M10, D85). Never panics;
+/// every failure path becomes a [`JobEvent::Failed`] or [`JobEvent::MbFailed`].
 fn process_job(
     job: &Job,
     ctx: &WorkerCtx,
@@ -201,6 +232,7 @@ fn process_job(
             *id, center, *start_jd, *stop_jd, step, ctx, windows,
         ),
         Job::ObjData { id } => process_obj_data(*id, ctx),
+        Job::MbCatalog => process_mb_catalog(ctx),
     }
 }
 
@@ -323,6 +355,47 @@ fn process_obj_data(id: i64, ctx: &WorkerCtx) -> JobEvent {
             JobEvent::ObjData { id, meta }
         }
         Err(e) => JobEvent::Failed { id, message: format!("Horizons OBJ_DATA fetch failed: {e}") },
+    }
+}
+
+/// Process one MB-listing job (D85): disk hit → fresh fetch → parse →
+/// persist. Never panics; every failure path becomes a [`JobEvent::MbFailed`].
+///
+/// Disk-first, by design: the listing is near-static ("does not change
+/// often"), so the common case is a deserialization of the persisted file —
+/// no network at all, works offline. Only a cold cache reaches Horizons
+/// (`COMMAND=MB`, the same request the CLI's `catalog --mb` subcommand
+/// runs); the parsed entries are then stored under the fixed cache file
+/// name so every later session serves offline.
+fn process_mb_catalog(ctx: &WorkerCtx) -> JobEvent {
+    // 1) Disk hit: a previous session cached the listing — serve it.
+    if let Some(cache) = &ctx.cache {
+        if let Some(entries) = load_mb_catalog(cache) {
+            return JobEvent::MbCatalog { entries };
+        }
+    }
+
+    // 2) Fresh fetch. Needs the runtime + client; if either failed to start,
+    //    report it rather than hanging the job.
+    let (Some(rt), Some(client)) = (ctx.rt.as_ref(), ctx.client.as_ref()) else {
+        return JobEvent::MbFailed {
+            message: "worker backend unavailable (runtime or HTTP client failed to start)".into(),
+        };
+    };
+    let req = HorizonsRequest::catalog_listing();
+    match rt.block_on(client.fetch_mb_catalog(&req)) {
+        Ok(text) => match parse_mb_catalog(&text) {
+            Ok(entries) => {
+                // Best-effort persist; a failed write does not fail the job
+                // (same policy as the window cache, D36).
+                if let Some(cache) = &ctx.cache {
+                    let _ = store_mb_catalog(cache, &entries);
+                }
+                JobEvent::MbCatalog { entries }
+            }
+            Err(e) => JobEvent::MbFailed { message: format!("MB listing parse failed: {e}") },
+        },
+        Err(e) => JobEvent::MbFailed { message: format!("Horizons MB listing fetch failed: {e}") },
     }
 }
 

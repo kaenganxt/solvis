@@ -38,6 +38,17 @@ class_name UiObjectPanel
 ##                      resolves THIS field's text (bare integer = id; else a
 ##                      unique name/id match), so Fetch keeps working off the
 ##                      same input.
+##                      D85: once a backend session ALREADY EXISTS, a query
+##                      that misses the local catalog and is not a bare ID
+##                      warms the full Horizons MB listing (the authoritative
+##                      id↔name table, ~827 bodies): a synchronous
+##                      disk-cache read first (offline, instant — the listing
+##                      is near-static), else an async worker job whose
+##                      settle arrives as horizons_catalog_settled. Loaded
+##                      listing supersedes the local catalog as the search
+##                      source (and feeds _resolve_target). Typing itself
+##                      still never opts in (D84/D64 hold verbatim — the
+##                      session is created by the first add/fetch).
 ##   - mission window   start-JD + days LineEdits + step OptionButton
 ##                      ("1d"/"1h"/"10m" — the backend StepPolicy ladder) +
 ##                      Fetch button. Submits a non-blocking request_window
@@ -78,6 +89,7 @@ var _step_button: OptionButton
 var _fetch_button: Button
 var _status_label: Label
 var _progress_bar: ProgressBar # M9 (D77): indeterminate while jobs are in flight
+var _mb_entries: Array = [] # D85: the loaded full Horizons listing — empty until the warm-up lands it (sync disk read or async settle); once set it SUPERSEDES the local catalog as the search & add source
 
 func _ready() -> void:
 	if scene == null:
@@ -108,10 +120,12 @@ func _ready() -> void:
 	# the indeterminate progress bar; mission_finished carries the window's
 	# `source` so a disk-cache serve is distinguishable from a live fetch.
 	# M10: physical_data_settled carries OBJ_DATA outcomes (the search & add
-	# path for catalog-external ids).
+	# path for catalog-external ids). D85: horizons_catalog_settled carries
+	# the full-MB-listing outcome (the search-as-you-type warm-up).
 	scene.mission_finished.connect(_on_mission_finished)
 	scene.fetch_progress.connect(_on_fetch_progress)
 	scene.physical_data_settled.connect(_on_physical_data_settled)
+	scene.horizons_catalog_settled.connect(_on_horizons_catalog_settled)
 
 ## Keep the panel's BOTTOM edge pinned to the viewport bottom even when a long
 ## status message wraps to many lines. A bottom-anchored container grows
@@ -346,29 +360,89 @@ func _populate_add_results(query: String) -> void:
 		return
 	var needle := query.to_lower()
 	var hits := 0
-	for e in scene.catalog_entries():
+	# D85: once the full listing is loaded it SUPERSEDES the local catalog
+	# as the source (the 827-body MB table contains every catalog body and
+	# much more); until it arrives the search stays on the local catalog
+	# (D84 semantics, verbatim). The wire shapes differ — catalog rows carry
+	# `kind`, MB rows carry `designation`/`aliases` — so the match and the
+	# label are field-driven (.get with "" defaults covers both).
+	var source: Array = _mb_entries if not _mb_entries.is_empty() else scene.catalog_entries()
+	for e in source:
 		var d: Dictionary = e
-		var name := String(d["name"])
+		var name := String(d.get("name", ""))
 		var id := int(d["id"])
-		if name.to_lower().contains(needle) or str(id).contains(needle):
-			_add_results.add_item("%s — %s" % [name, String(d["kind"])])
+		var kind := String(d.get("kind", "")) # catalog rows only
+		var aliases := String(d.get("aliases", "")) # MB rows only
+		var designation := String(d.get("designation", "")) # MB rows only
+		if name.to_lower().contains(needle) or str(id).contains(needle) \
+				or aliases.to_lower().contains(needle) or designation.to_lower().contains(needle):
+			var label := name
+			var tail := kind if kind != "" else (aliases if aliases != "" else designation)
+			if tail != "":
+				label += " — " + tail
+			_add_results.add_item(label)
 			# Metadata rides along: the selection handler needs the id.
 			_add_results.set_item_metadata(_add_results.item_count - 1, id)
 			hits += 1
 	if hits == 0 and query.is_valid_int():
-		# No catalog match, but the query is a bare Horizons ID: offer an
-		# explicit lookup so catalog-EXTERNAL bodies (comets, asteroids,
-		# spacecraft — e.g. 400 = asteroid Ducrosa) stay addable. Selection
-		# runs the SAME add flow; meta()'s found flag decides add vs. the
-		# async OBJ_DATA fetch.
+		# No match, but the query is a bare Horizons ID: offer an explicit
+		# lookup so catalog-EXTERNAL bodies (comets, asteroids, spacecraft —
+		# e.g. 400 = asteroid Ducrosa, absent from the MB listing) stay
+		# addable. Selection runs the SAME add flow; meta()'s found flag
+		# decides add vs. the async OBJ_DATA fetch.
 		_add_results.add_item("Look up ID %s on Horizons" % query)
 		_add_results.set_item_metadata(_add_results.item_count - 1, int(query))
 		hits += 1
+	elif hits == 0:
+		# D85 warm-up trigger: a miss in the local catalog that is NOT a
+		# bare ID. The listing loads only when a session ALREADY EXISTS —
+		# typing never opts in (D84/D64 hold verbatim).
+		_warm_full_catalog(query)
 	# Hidden while idle (no query / no matches): a hidden child contributes
 	# to NEITHER the container's minimum size NOR its layout (tree probe),
 	# so the panel keeps its 380px baseline until results actually appear;
 	# the +90px rides D78's re-pin when they do.
 	_add_results.visible = hits > 0
+
+## D85: warm the full Horizons MB listing — the authoritative id↔name table
+## behind this search. First a synchronous disk-cache read: the listing is
+## near-static, so a previous session's cache serves instantly and offline
+## — the CURRENT query is then re-scored against it. A cold cache submits
+## the async worker job (the scene tracks + polls it, D30); the settle
+## handler re-populates when the listing lands. Guards, in order: no
+## session or a session without the listing methods (harness fakes) leaves
+## the search on the local catalog; a fetch already in flight waits for its
+## settle instead of re-submitting.
+func _warm_full_catalog(query: String) -> void:
+	var bp = scene.backend_provider()
+	if bp == null or not bp.has_method("mb_catalog"):
+		return # typing/searching never creates a session (D84/D64)
+	if scene.pending_horizons_catalog() > 0:
+		return # a listing job is already in flight — its settle re-populates
+	var cached: Array = bp.mb_catalog()
+	if not cached.is_empty():
+		_mb_entries = cached
+		_status_label.text = "Full Horizons catalog loaded from the offline disk cache (%d bodies) — searching it." % cached.size()
+		# Re-score THIS query against the loaded listing. Bounded: _mb_entries
+		# is set now, so the warm-up branch cannot re-enter on the second pass.
+		_populate_add_results(query)
+		return
+	if scene.request_horizons_catalog() > 0:
+		_status_label.text = "Searching the full Horizons catalog — results widen when the listing lands…"
+
+## The scene's poll drain announces MB-listing outcomes (D30 — poll, never
+## signal). On success the listing supersedes the local catalog as the
+## search source (and feeds _resolve_target): the CURRENT query is
+## re-scored against it immediately. On failure: report — the search stays
+## on the local catalog (D84 semantics); the next miss-query re-submits.
+func _on_horizons_catalog_settled(ok: bool, message: String, entries: Array) -> void:
+	if ok and not entries.is_empty():
+		_mb_entries = entries
+		_status_label.text = "Full Horizons catalog loaded (%d bodies) — search now covers all of it." % entries.size()
+		if _add_search != null:
+			_populate_add_results(_add_search.text.strip_edges())
+	else:
+		_status_label.text = "Full-catalog search unavailable: %s — search stays on the local catalog." % message
 
 func _on_add_result_selected(index: int) -> void:
 	var id: int = int(_add_results.get_item_metadata(index))
@@ -417,18 +491,27 @@ func _add_body(id: int) -> void:
 ## Resolve free text to a body id (D84): a bare integer is the Horizons id
 ## itself; otherwise a case-insensitive name/id match in the catalog — UNIQUE
 ## only (ambiguous or empty text resolves to -1; the caller reports).
+## D85: once the full listing is loaded it supersedes the local catalog
+## here too, and the match widens to the MB rows' designation/aliases
+## ("Luna" finds the Moon, "Geocenter" finds Earth).
 func _resolve_target(text: String) -> int:
 	if text == "":
 		return -1
 	if text.is_valid_int(): # String.is_valid_int (4.8 docs; accepts "-31")
 		return int(text)
 	var needle := text.to_lower()
+	var source: Array = _mb_entries if not _mb_entries.is_empty() else scene.catalog_entries()
 	var found := -1
 	var hits := 0
-	for e in scene.catalog_entries():
+	for e in source:
 		var d: Dictionary = e
-		if String(d["name"]).to_lower().contains(needle) or str(int(d["id"])).contains(needle):
-			found = int(d["id"])
+		var id := int(d["id"])
+		var name := String(d.get("name", ""))
+		var aliases := String(d.get("aliases", ""))
+		var designation := String(d.get("designation", ""))
+		if name.to_lower().contains(needle) or str(id).contains(needle) \
+				or aliases.to_lower().contains(needle) or designation.to_lower().contains(needle):
+			found = id
 			hits += 1
 	if hits == 1:
 		return found

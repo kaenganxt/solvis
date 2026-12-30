@@ -81,7 +81,11 @@ here before writing GDScript against "what the docs say".
 
 ### GDScript parser & language
 
-- `for _ in N` is **rejected** — `_` is not a loop-variable name; use a real name.
+- `for _ in N` is **rejected** — `_` is not a loop-variable name; use a real
+  name. Same class: **`pass` is a reserved keyword** (4.8 docs keyword table:
+  keywords cannot be identifiers) — `var pass := …` is a parse error
+  ("Expected variable name after \"var\""); found in the D85 live probe,
+  2026-12-30.
 - `deg2rad()` does not exist → **`deg_to_rad()`**.
 - `%e` / `%.3e` are **parse errors** — only `%f` / `%.3f` / `%d` / `%s`.
 - `String.strip()` **does not exist** (removed after deprecation) → `strip_edges()`.

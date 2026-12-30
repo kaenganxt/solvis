@@ -14,6 +14,7 @@ mod worker;
 
 use godot::prelude::*;
 use solvis_core::catalog::{Body, BodyId, BodyKind, Catalog};
+use solvis_core::mbcatalog::MbEntry;
 use solvis_core::time::JulianDate;
 use worker::{Job, JobEvent, WorkerHandle};
 
@@ -117,6 +118,41 @@ fn body_to_dict(body: &Body) -> VarDictionary {
     d.set("color", &rgb_dict(r, g, b));
 
     d
+}
+
+/// IDs that must never reach the UI as selectable bodies (D70): the
+/// Earth–Moon barycenter (3) and the Solar System Barycenter (0) are
+/// reference points, not bodies. The MB listing carries both rows, so the
+/// presentation layer drops them here — single source of truth: the
+/// synchronous `mb_catalog()` and the async `poll_ready()` MB event both
+/// ride [`mb_entries_to_array`], and GDScript can never offer either id.
+const REFERENCE_POINT_IDS: [i64; 2] = [BodyId::EMB.0, 0];
+
+/// One MB listing row as a GDScript dict: `{id, name, designation,
+/// aliases}` — empty strings where the listing column was blank (the
+/// `Option<String>` wire form would force nil-handling in every consumer;
+/// the empty string IS the "blank column" answer).
+fn mb_entry_to_dict(e: &MbEntry) -> VarDictionary {
+    let mut d = VarDictionary::new();
+    d.set("id", e.id);
+    d.set("name", e.name.as_str());
+    d.set("designation", e.designation.as_deref().unwrap_or(""));
+    d.set("aliases", e.aliases.as_deref().unwrap_or(""));
+    d
+}
+
+/// The MB listing as a GDScript array, D70-reference-points filtered
+/// (see [`REFERENCE_POINT_IDS`]).
+fn mb_entries_to_array(entries: &[MbEntry]) -> VarArray {
+    let mut out = VarArray::new();
+    for e in entries {
+        if REFERENCE_POINT_IDS.contains(&e.id) {
+            continue;
+        }
+        let d = mb_entry_to_dict(e);
+        out.push(&d);
+    }
+    out
 }
 
 /// A Godot-facing facade over `solvis-core`.
@@ -315,6 +351,35 @@ impl SolvisBackend {
         i32::from(self.worker.submit(job))
     }
 
+    /// The full Horizons major-bodies listing (`COMMAND=MB`) from the DISK
+    /// CACHE (D85) — the authoritative id↔name table (827 rows as of
+    /// 2026-12) behind the object panel's search-as-you-type. Synchronous
+    /// and network-free: `None`/empty when the listing was never cached
+    /// (a cold cache answers an empty array; the caller then submits
+    /// [`Self::request_mb_catalog`] for the async fetch). D70 reference
+    /// points (SSB id 0, EMB id 3) are filtered out here and in the async
+    /// event alike.
+    #[func]
+    pub fn mb_catalog(&self) -> VarArray {
+        match self.worker.disk_mb_entries() {
+            Some(entries) => mb_entries_to_array(&entries),
+            None => VarArray::new(),
+        }
+    }
+
+    /// Enqueue a non-blocking fetch of the full `COMMAND=MB` major-bodies
+    /// listing (D85): disk-cached under a fixed file name (the listing is
+    /// near-static — no TTL), so a second submission in any session serves
+    /// offline. The outcome arrives through [`Self::poll_ready`] as a
+    /// `kind: "mb"` event — `{id: -1, kind, ok, message, source, entries}`
+    /// — `entries` being the same filtered array [`Self::mb_catalog`]
+    /// returns (empty on failure). Returns 1 when enqueued, 0 when the
+    /// worker is gone.
+    #[func]
+    pub fn request_mb_catalog(&self) -> i32 {
+        i32::from(self.worker.submit(Job::MbCatalog))
+    }
+
     /// Drain the worker's finished-job queue (main thread only, D30). Each
     /// event becomes a dict tagged with `kind` (M10): `"window"` for
     /// ephemeris outcomes — `{id, kind, ok, message, source}`, where `ok=true`
@@ -327,9 +392,13 @@ impl SolvisBackend {
     /// radius_km, axial_tilt_deg, spin_period_hr}` — `name` is `""` when
     /// Horizons reported none (short-form responses), the three floats are
     /// nil where the response omitted them, and `source` is always `"fetch"`
-    /// (OBJ_DATA answers are never cached). A *failed* OBJ_DATA job arrives
+    /// (OBJ_DATA answers are never cached). *Failed* OBJ_DATA jobs arrive
     /// as `kind: "window"` with `ok=false` + `message` — the GDScript side
-    /// tells it apart by which pending list the `id` sits in. Call this every
+    /// tells it apart by which pending list the `id` sits in. `"mb"` events
+    /// (D85) carry the full-listing outcome: `{id: -1, kind, ok, message,
+    /// source, entries}` — `entries` is the D70-filtered array [`Self::
+    /// mb_catalog`] returns (empty when `ok=false`); GDScript routes these
+    /// by `kind`, never by the sentinel `id`. Call this every
     /// frame (or on a timer) to learn when requested jobs are ready.
     #[func]
     pub fn poll_ready(&self) -> VarArray {
@@ -369,6 +438,26 @@ impl SolvisBackend {
                     d.set("radius_km", &opt_f64(radius));
                     d.set("axial_tilt_deg", &opt_f64(tilt));
                     d.set("spin_period_hr", &opt_f64(spin));
+                }
+                // MB-listing outcomes (D85): `id` is the -1 sentinel (the
+                // job has no body id — GDScript routes by `kind`), `source`
+                // stays "" (map/disk/fetch is a window concept; the disk
+                // serve happens synchronously in `mb_catalog()` instead).
+                JobEvent::MbCatalog { entries } => {
+                    d.set("id", -1);
+                    d.set("kind", "mb");
+                    d.set("ok", true);
+                    d.set("message", "");
+                    d.set("source", "");
+                    let arr = mb_entries_to_array(&entries);
+                    d.set("entries", &arr);
+                }
+                JobEvent::MbFailed { message } => {
+                    d.set("id", -1);
+                    d.set("kind", "mb");
+                    d.set("ok", false);
+                    d.set("message", message.as_str());
+                    d.set("source", "");
                 }
             }
             out.push(&d);

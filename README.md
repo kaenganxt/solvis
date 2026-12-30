@@ -27,7 +27,9 @@ godot --path game
 
 The scene runs on a built-in mock ephemeris (analytic Kepler orbits) by default;
 live Horizons data is opt-in per object via the in-game search & add panel
-(D84 — results appear while typing) — the backend session never auto-starts
+(D84 — results appear while typing; D85 — a query that misses the local
+catalog warms the full ~825-body Horizons listing, disk-cached so later
+sessions serve it offline) — the backend session never auto-starts
 (decision D65, `docs/decisions.md`).
 
 All verification gates (backend tests, headless checks, visual smoke test) run

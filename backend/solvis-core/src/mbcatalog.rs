@@ -45,10 +45,11 @@
 //! No regex, no allocation-heavy scanning: hand-rolled like [`crate::objdata`]
 //! so the crate stays WASM-safe.
 
+use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 /// One row of the Horizons `COMMAND=MB` major-bodies listing.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct MbEntry {
     /// Horizons catalog id (the authoritative one — never a hardcoded guess).
     pub id: i64,
@@ -164,6 +165,42 @@ fn field(line: &str, start: usize, end: usize) -> Option<String> {
     }
 }
 
+/// Fixed file name of the persisted MB catalog cache (D85). Lives in the
+/// same cache directory as the ephemeris windows (`$HOME/.cache/solvis`).
+#[cfg(feature = "fs")]
+pub const MB_CACHE_FILE: &str = "mb_catalog.json";
+
+/// Load the cached MB listing (parsed entries) from the cache directory.
+///
+/// Miss, unreadable, and corrupt all answer `None` — the same discipline as
+/// [`crate::cache::DiskCache::load`]: a damaged file is a miss, never an
+/// error, and the next store overwrites it atomically. The stored form is
+/// the PARSED entries (JSON), so a serve is a deserialization, not a
+/// re-parse of the fixed-column listing.
+#[cfg(feature = "fs")]
+pub fn load_mb_catalog(cache: &crate::cache::DiskCache) -> Option<Vec<MbEntry>> {
+    let text = std::fs::read_to_string(cache.dir().join(MB_CACHE_FILE)).ok()?;
+    serde_json::from_str(&text).ok()
+}
+
+/// Store the parsed MB listing as JSON, atomically (write `*.tmp`, then
+/// rename — the same discipline as [`crate::cache::DiskCache::store`]).
+/// Best-effort by design: a failed write does not fail the caller's flow,
+/// mirroring the window-cache policy (D36).
+#[cfg(feature = "fs")]
+pub fn store_mb_catalog(
+    cache: &crate::cache::DiskCache,
+    entries: &[MbEntry],
+) -> Result<(), crate::cache::CacheError> {
+    let path = cache.dir().join(MB_CACHE_FILE);
+    let tmp = cache.dir().join(format!("{MB_CACHE_FILE}.tmp"));
+    let text = serde_json::to_string_pretty(entries)
+        .map_err(|e| crate::cache::CacheError::Corrupt(e.to_string()))?;
+    std::fs::write(&tmp, text)?;
+    std::fs::rename(&tmp, &path)?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -245,5 +282,68 @@ mod tests {
         // An API error envelope (e.g. out-of-bounds id) has no header row.
         let err = parse_mb_catalog("DXREAD: requested IOBJ= 3134619 is out of bounds").unwrap_err();
         assert!(matches!(err, MbCatalogError::MissingHeader));
+    }
+}
+
+#[cfg(all(test, feature = "fs"))]
+mod fs_tests {
+    use super::*;
+    use crate::cache::DiskCache;
+
+    /// Same miniature listing as the parser tests — parsed entries are what
+    /// the cache stores, so the round trip is exercised end to end.
+    const MINI: &str = "\
+ *******************************************************************************
+  Multiple major-bodies match string \"*\"
+
+  ID#      Name                               Designation  IAU/aliases/other   
+  -------  ---------------------------------- -----------  ------------------- 
+        0  Solar System Barycenter                         SSB                  
+      301  Moon                                            Luna                 
+      -31  Voyager 1 (spacecraft)             1977-084A                         
+";
+
+    #[test]
+    fn mb_catalog_cache_round_trip() {
+        let dir = std::env::temp_dir().join(format!("solvis-mbcache-test-{}", std::process::id()));
+        let cache = DiskCache::open(&dir).expect("open temp cache dir");
+        assert!(load_mb_catalog(&cache).is_none(), "miss on an empty cache");
+
+        let entries = parse_mb_catalog(MINI).expect("valid listing");
+        store_mb_catalog(&cache, &entries).expect("store");
+        let back = load_mb_catalog(&cache).expect("load");
+        assert_eq!(back, entries, "round trip must preserve every field");
+        assert!(dir.join(MB_CACHE_FILE).exists(), "the file name is the fixed constant");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn corrupt_or_missing_cache_is_a_silent_miss() {
+        let dir = std::env::temp_dir().join(format!("solvis-mbcache-test2-{}", std::process::id()));
+        let cache = DiskCache::open(&dir).expect("open");
+        // Corrupt file: a miss, never a panic or an error (D36 discipline).
+        std::fs::write(dir.join(MB_CACHE_FILE), b"{ not json").unwrap();
+        assert!(load_mb_catalog(&cache).is_none());
+        // A successful store heals the corrupt file.
+        let entries = parse_mb_catalog(MINI).expect("valid listing");
+        store_mb_catalog(&cache, &entries).expect("store");
+        assert_eq!(load_mb_catalog(&cache), Some(entries));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn store_leaves_no_tmp_files() {
+        let dir = std::env::temp_dir().join(format!("solvis-mbcache-test3-{}", std::process::id()));
+        let cache = DiskCache::open(&dir).expect("open");
+        let entries = parse_mb_catalog(MINI).expect("valid listing");
+        store_mb_catalog(&cache, &entries).expect("store");
+        let leftovers: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n.ends_with(".tmp"))
+            .collect();
+        assert!(leftovers.is_empty(), "atomic write must rename away the temp file: {leftovers:?}");
+        std::fs::remove_dir_all(&dir).ok();
     }
 }

@@ -158,6 +158,16 @@ Rust owns these (AGENTS.md §5, constraint 6) — no GDScript ports exist.
 - `request_obj_data(id) -> int` — M10 (D82): enqueue an OBJ_DATA
   physical-properties fetch (radius / axial tilt / spin period) for one id.
   Returns 1, or 0 when refused (the Earth–Moon barycenter id 3 — D70).
+- `mb_catalog() -> Array` — D85: the full `COMMAND=MB` major-bodies listing
+  from the **disk cache** (synchronous, network-free; empty when the listing
+  was never cached) — `[{id, name, designation, aliases}, ...]`, the
+  D70 reference points (SSB id 0, EMB id 3) filtered out. The object panel's
+  search-as-you-type warms this listing on a miss query.
+- `request_mb_catalog() -> int` — D85: enqueue one MB-listing job. The
+  worker checks the disk cache first (a previous session's listing serves
+  offline), else fetches `COMMAND=MB` once and persists it under the fixed
+  cache file name (`$HOME/.cache/solvis/mb_catalog.json` — the listing is
+  near-static, so no TTL).
 - `poll_ready() -> Array[Dictionary]` — drains finished jobs into dicts,
   **main thread only, call every frame**. Each event carries a `kind`
   (D82):
@@ -170,6 +180,10 @@ Rust owns these (AGENTS.md §5, constraint 6) — no GDScript ports exist.
     nothing), `source` always `"fetch"` (OBJ_DATA answers are never cached).
     A **failed** OBJ_DATA arrives as `kind: "window"` — GDScript
     disambiguates by which pending list the id sits in.
+  - `"mb"` (D85) → `{id: -1, kind, ok, message, source, entries}` — the
+    listing outcome; `entries` is the D70-filtered array `mb_catalog()`
+    returns (empty on failure). The `id` is a sentinel (the job has no body
+    id) — GDScript routes these events by `kind`, never by the id.
 - `window_snapshot(id) -> Dictionary` → `{id, found, count, times, states,
   start_jd, stop_jd}` — `times` = one JD per sample, `states` = 6 consecutive
   floats per sample `[x_km, y_km, z_km, vx_km_s, vy_km_s, vz_km_s]` (both
@@ -258,14 +272,18 @@ touches it off the main thread.
   picker + Now, timeline slider), **camera** bottom-left (free-camera toggle,
   log distance slider, target readout), **object** bottom-right (layer
   toggles default-on, searchable catalog browser, search & add (live
-  name/id filter + Horizons-lookup fallback for bare IDs, D84) with `meta()`
+  name/id filter + Horizons-lookup fallback for bare IDs, D84; a miss
+  query with a session already present warms the full Horizons MB
+  listing — disk-cached, alias-widened matching, D85) with `meta()`
   validation + OBJ_DATA auto-fetch, mission-window lazy fetch with
   indeterminate progress bar — D66/D76/D77/D82), **display** top-right
   (size multiplier, label/orbit toggles AND-composed with layer state —
   D83).
 - **Catalog scope (D70)** — 12 mock bodies / 11 backend catalog bodies: the
   Earth–Moon barycenter (id 3) is a reference point, not a body, and is
-  excluded from every selectable catalog and from search & add.
+  excluded from every selectable catalog and from search & add. The D85
+  full MB listing carries both reference-point rows (SSB id 0, EMB id 3)
+  but applies the same exclusion Rust-side — the surfaces never see them.
 
 ## 6. Verification
 

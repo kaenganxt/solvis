@@ -231,6 +231,28 @@ func request_obj_data(id: int) -> int:
 func supports_obj_data() -> bool:
 	return _backend.has_method("request_obj_data")
 
+## --- D85: full Horizons listing (search-as-you-type) ---------------------------
+
+## Synchronous read of the disk-cached `COMMAND=MB` listing (no network):
+## [{id, name, designation, aliases}, ...] — empty when the listing was
+## never cached (the caller then submits `request_mb_catalog()` for the
+## async fetch). D70 reference points (SSB id 0, EMB id 3) are filtered
+## Rust-side; this array is safe to offer in search results as-is.
+func mb_catalog() -> Array:
+	if not _backend.has_method("mb_catalog"):
+		return []
+	return _backend.mb_catalog()
+
+## Non-blocking fetch of the full MB listing (D85): the worker checks the
+## disk cache first (offline serve), else fetches `COMMAND=MB` once and
+## persists it. Returns 1 when enqueued, 0 when the session has no such
+## method (harness fakes). The outcome arrives through the scene's
+## poll drain as a `kind: "mb"` event (D30 — never a signal).
+func request_mb_catalog() -> int:
+	if not _backend.has_method("request_mb_catalog"):
+		return 0
+	return int(_backend.call("request_mb_catalog"))
+
 ## Drain finished jobs (main thread only, D30): [{id, ok, message, source}] —
 ## call every frame while a fetch is pending (no signals: the worker's Gd<T>
 ## is !Send, so results cross threads only through the shared map). M9 (D76):

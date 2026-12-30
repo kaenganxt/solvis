@@ -33,6 +33,16 @@ extends SceneTree
 ##       body from the fetched metadata; a failed OBJ_DATA (no physical
 ##       data — asteroid 400's real-world outcome) is reported and leaves
 ##       no body; fetch_progress stays silent for the OBJ_DATA family.
+##   (f) D85 full-catalog warm-up (scripted fake, NO network): typing a
+##       miss query with NO session constructs nothing (D64 holds); a
+##       session without the listing methods keeps the search local; a
+##       cold-cache miss submits the async MB-listing job once (a second
+##       miss while in flight does not re-submit); a FAILED settle reports
+##       and leaves the search local; the next miss re-submits and a
+##       SUCCESS settle lands the listing — the current query re-scores
+##       against it (alias widening: "luna" finds the Moon), _resolve_target
+##       widens too, and fetch_progress stays silent. A WARM disk cache
+##       serves the listing synchronously with no submission at all.
 ##
 ## Run:  timeout 180 godot --headless --path game --script res://tests/m8_check.gd
 ## Exit code 0 = every check passed.
@@ -68,6 +78,10 @@ func _initialize() -> void:
 	# (e) M10 OBJ_DATA physical-data flow (scripted fake — no network, no
 	# extension needed; the fake stands in for the backend session).
 	await _test_objdata_flow()
+
+	# (f) D85 full-catalog warm-up (scripted fake — no network, no extension
+	# needed; the fake stands in for the backend session + its disk cache).
+	await _test_mb_catalog_flow()
 
 	print("")
 	print("M8 result: %d passed, %d failed, %d skipped" % [_pass, _fail, _skip])
@@ -696,3 +710,165 @@ func _test_objdata_flow() -> void:
 	_check(not sys3.has_body(miss), "failed OBJ_DATA leaves no body")
 	_check(sys3.pending_objdata_count() == 0, "both settles drained the OBJ_DATA tracker")
 	_check(counter.n == 0, "fetch_progress stayed silent through the whole OBJ_DATA flow")
+
+# --- scripted fake backend session (D85 full-catalog warm-up) ------------------
+
+## Stands in for backend_ephemeris_provider.gd for the MB-listing flow
+## (ObjDataFake's pattern): mb_catalog() is the synchronous disk-cache read
+## (test-controlled — `disk`), request_mb_catalog() records submissions, and
+## the queue drains `kind: "mb"` settles through the scene's poll contract
+## (D30). meta() answers found:false for every id (the catalog-external
+## stand-in the add flow needs if a result is ever selected).
+class MbFake:
+	var disk := [] # what the synchronous mb_catalog() read returns
+	var queue := [] # pending settles, drained by poll_ready() in order
+	var seen_requests := 0 # submissions recorded by request_mb_catalog()
+
+	func mb_catalog() -> Array:
+		return disk
+
+	func request_mb_catalog() -> int:
+		seen_requests += 1
+		return 1
+
+	func poll_ready() -> Array:
+		var out := []
+		while not queue.is_empty():
+			out.append(queue.pop_front())
+		return out
+
+	func meta(id: int) -> Dictionary:
+		return {"id": id, "found": false}
+
+# --- (f) D85 full-catalog warm-up (scripted fake, no network) ------------------
+
+func _test_mb_catalog_flow() -> void:
+	print("--- (f) D85 full-catalog warm-up (scripted fake session) ---")
+	var scene_res = load("res://scenes/SolarSystem3D.tscn")
+	if scene_res == null:
+		_check(false, "SolarSystem3D.tscn loads")
+		return
+	var sys4 = scene_res.instantiate() # default mock provider (D49)
+	root.add_child(sys4)
+	await process_frame
+	if sys4.get_body_node(Mock.SUN) == null:
+		sys4.call("_ready") # fallback: build manually if _ready() didn't fire
+	await process_frame
+	if sys4.get_body_node(Mock.SUN) == null:
+		_check(false, "scene builds (Sun node exists)")
+		return
+	var ui4 = sys4.get("_object_ui")
+	var add_search: Variant = ui4.get("_add_search")
+	var add_results: Variant = ui4.get("_add_results")
+	var status: Variant = ui4.get("_status_label")
+
+	# (1) Typing never opts in (D84/D64 hold verbatim): a miss query with NO
+	# session leaves the search on the local catalog and constructs nothing.
+	add_search.text = "luna"
+	ui4.call("_on_add_search_changed", "luna")
+	_check(add_results.item_count == 0 and not add_results.visible,
+		"miss query 'luna' with no session -> no results, list stays hidden")
+	_check(sys4.backend_provider() == null,
+		"warm-up never creates a backend session (D64 holds)")
+
+	# (2) A session WITHOUT the listing methods (the plain harness fake)
+	# keeps the search local — no crash, no submission.
+	var plain := ObjDataFake.new()
+	sys4._backend_provider = plain
+	add_search.text = "luna"
+	ui4.call("_on_add_search_changed", "luna")
+	_check(add_results.item_count == 0 and not add_results.visible,
+		"session without mb_catalog() -> warm-up skips, search stays local")
+
+	# (3) Cold cache: the miss query submits the async listing job exactly
+	# once and announces it. A bare-ID query (even one that misses locally)
+	# takes the synthetic-lookup path instead — it never warms (D84).
+	var fake := MbFake.new()
+	sys4._backend_provider = fake
+	var counter := ProgressCounter.new()
+	sys4.fetch_progress.connect(counter.bump)
+	add_search.text = "9000001"
+	ui4.call("_on_add_search_changed", "9000001")
+	_check(add_results.item_count == 1 and add_results.get_item_text(0).find("Horizons") >= 0,
+		"unmatched bare id -> the 'look it up on Horizons' result, no warm-up")
+	_check(fake.seen_requests == 0, "a bare-ID query never warms the listing (D84)")
+	add_search.text = "luna"
+	ui4.call("_on_add_search_changed", "luna")
+	_check(fake.seen_requests == 1, "cold-cache miss -> the listing fetch is submitted once")
+	_check(sys4.pending_horizons_catalog() == 1, "scene tracks the in-flight listing job")
+	_check(status.text.find("full Horizons catalog") >= 0,
+		"warm-up announces the pending listing fetch")
+	add_search.text = "vesta"
+	ui4.call("_on_add_search_changed", "vesta")
+	_check(fake.seen_requests == 1, "a second miss while in flight does not re-submit")
+
+	# (4) A FAILED settle clears the pending flag, reports, and leaves the
+	# search on the local catalog (no listing to load).
+	fake.queue.append({"id": -1, "ok": false, "message": "network unreachable", "kind": "mb", "source": ""})
+	var failed := false
+	for i in range(0, 30):
+		await process_frame
+		if status.text.find("unavailable") >= 0:
+			failed = true
+			break
+	_check(failed, "failed mb settle is reported (search stays on the local catalog)")
+	_check(sys4.pending_horizons_catalog() == 0, "the failed listing job drained the pending flag")
+	_check(not add_results.visible, "no results while the listing never loaded")
+
+	# (5) The next miss re-submits (the failure did not wedge the warm-up),
+	# and a SUCCESS settle lands the listing: the CURRENT query re-scores
+	# against it — alias widening, "luna" finds the Moon.
+	add_search.text = "luna"
+	ui4.call("_on_add_search_changed", "luna")
+	_check(fake.seen_requests == 2, "a miss after the failure re-submits the listing fetch")
+	fake.queue.append({
+		"id": -1, "ok": true, "message": "", "kind": "mb", "source": "",
+		"entries": [
+			{"id": Mock.MOON, "name": "Moon", "designation": "", "aliases": "Luna"},
+			{"id": 9000001, "name": "Test Comet", "designation": "", "aliases": ""},
+		],
+	})
+	var landed := false
+	for i in range(0, 30):
+		await process_frame
+		if status.text.find("Full Horizons catalog loaded") >= 0:
+			landed = true
+			break
+	_check(landed, "successful mb settle lands the listing and reports it")
+	_check(add_results.item_count == 1 and int(add_results.get_item_metadata(0)) == Mock.MOON,
+		"the current query re-scores against the listing: 'luna' -> the Moon via its alias")
+	_check(add_results.visible, "widened results are visible")
+	_check(ui4.call("_resolve_target", "luna") == Mock.MOON,
+		"_resolve_target widens to the listing too ('luna' -> the Moon id)")
+	_check(counter.n == 0, "mb settles never emit fetch_progress (M9 bar = windows only)")
+
+	# (6) Warm disk cache (second scene): the synchronous read serves the
+	# listing with NO submission and NO pending job — the query re-scores
+	# immediately. This is the offline steady state: the listing is
+	# near-static, so later sessions never touch the network for it.
+	var sys5 = scene_res.instantiate()
+	root.add_child(sys5)
+	await process_frame
+	if sys5.get_body_node(Mock.SUN) == null:
+		sys5.call("_ready") # fallback: build manually if _ready() didn't fire
+	await process_frame
+	if sys5.get_body_node(Mock.SUN) == null:
+		_check(false, "second scene builds (sync-disk group)")
+		return
+	var ui5 = sys5.get("_object_ui")
+	var add_search5: Variant = ui5.get("_add_search")
+	var add_results5: Variant = ui5.get("_add_results")
+	var status5: Variant = ui5.get("_status_label")
+	var warm_fake := MbFake.new()
+	warm_fake.disk = [
+		{"id": Mock.MOON, "name": "Moon", "designation": "", "aliases": "Luna"},
+		{"id": 9000001, "name": "Test Comet", "designation": "", "aliases": ""},
+	]
+	sys5._backend_provider = warm_fake
+	add_search5.text = "luna"
+	ui5.call("_on_add_search_changed", "luna")
+	_check(warm_fake.seen_requests == 0, "warm disk cache -> no submission at all")
+	_check(sys5.pending_horizons_catalog() == 0, "sync disk serve leaves no pending job")
+	_check(add_results5.item_count == 1 and int(add_results5.get_item_metadata(0)) == Mock.MOON,
+		"warm disk cache serves synchronously: 'luna' -> the Moon via its alias")
+	_check(status5.text.find("offline disk cache") >= 0, "status names the offline disk-cache serve")

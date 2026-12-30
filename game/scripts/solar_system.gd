@@ -75,6 +75,14 @@ signal fetch_progress(pending: int)
 ## (D30 — the drain in _process emits it; the worker never signals).
 signal physical_data_settled(id: int, ok: bool, message: String, meta: Dictionary)
 
+## D85: emitted when the full Horizons MB listing job settles (the object
+## panel's search-as-you-type warms it). On success `entries` carries the
+## D70-filtered [{id, name, designation, aliases}, ...] array; on failure it
+## is empty and `message` explains. Like the other settles this is
+## poll-driven (D30 — the drain in _process emits it; the worker never
+## signals).
+signal horizons_catalog_settled(ok: bool, message: String, entries: Array)
+
 ## M6 time system: the sim clock + its HUD panel are preloaded the same way —
 ## the global-script-class cache is empty until an editor import pass runs, so
 ## cross-script references must resolve through preloads (see Mock above).
@@ -154,6 +162,7 @@ var _layer_visible := {"planets": true, "moons": true, "spacecraft": true}
 var _backend_provider # backend_ephemeris_provider.gd session — null until first opt-in (D49/D64)
 var _pending_fetches := [] # ids with an in-flight mission-window job (M8 lazy fetch; polled in _process)
 var _pending_objdata := [] # ids with an in-flight OBJ_DATA physical-data job (M10; same drain)
+var _pending_mb := false # D85: an in-flight full-MB-listing job (singleton — a flag, not an id list; same drain)
 var _object_ui # UiObjectPanel instance
 ## M10 display options (ui_display_panel.gd drives these): a multiplier on
 ## the rendered body radii (MIN/MAX clamps stay in force), plus the global
@@ -929,6 +938,30 @@ func request_physical_data(id: int) -> int:
 func pending_objdata_count() -> int:
 	return _pending_objdata.size()
 
+## Submit a non-blocking fetch of the full Horizons MB listing (D85): the
+## authoritative id↔name table (827 rows) behind the object panel's
+## search-as-you-type. The worker serves from the disk cache when a previous
+## session persisted the listing (offline), else fetches `COMMAND=MB` once
+## and stores it. Returns 1 when enqueued, 0 when nothing could be
+## submitted: no backend session, or a session without the method (harness
+## fakes). The job is tracked in _pending_mb and drained in _process()
+## (D30 — poll, never signal); the settle arrives as
+## horizons_catalog_settled(ok, message, entries).
+func request_horizons_catalog() -> int:
+	if _backend_provider == null:
+		return 0
+	if not _backend_provider.has_method("request_mb_catalog"):
+		return 0
+	var n: int = int(_backend_provider.request_mb_catalog())
+	if n > 0:
+		_pending_mb = true
+	return n
+
+## Whether a full-MB-listing job is in flight (D85; harnesses read this to
+## watch the drain — a flag, not a count: the listing is a singleton).
+func pending_horizons_catalog() -> int:
+	return 1 if _pending_mb else 0
+
 ## Drain finished fetch jobs every frame (main thread only, D30 — the worker's
 ## Gd<T> is !Send, results cross threads through the shared window map; there
 ## are no signals). Idle cost is one null/empty check per frame. M9: the
@@ -938,14 +971,17 @@ func pending_objdata_count() -> int:
 ##
 ## M10: the settled-job dict carries `kind` — "window" (the default for
 ## harness fakes that omit it) vs "objdata" (a SUCCESSFUL OBJ_DATA settle,
-## carrying name/radius_km/axial_tilt_deg/spin_period_hr). A FAILED OBJ_DATA
-## job arrives as kind "window" (D30 wire shape) — the pending lists tell the
-## two families apart. OBJ_DATA settles emit physical_data_settled and NEVER
-## fetch_progress (the M9 progress bar tracks mission windows only); a landed
-## window re-bakes the body's orbit line from the window's native-cadence
-## samples when it has one (see _orbit_points).
+## carrying name/radius_km/axial_tilt_deg/spin_period_hr) vs "mb" (D85: a
+## full-MB-listing settle, carrying `entries` — empty on failure). A FAILED
+## OBJ_DATA job arrives as kind "window" (D30 wire shape) — the pending lists
+## tell the two families apart; "mb" events route by kind alone (their `id`
+## is the -1 sentinel: the listing job has no body id). OBJ_DATA and MB
+## settles emit their own signals and NEVER fetch_progress (the M9 progress
+## bar tracks mission windows only); a landed window re-bakes the body's
+## orbit line from the window's native-cadence samples when it has one (see
+## _orbit_points).
 func _process(_delta: float) -> void:
-	if _backend_provider == null or (_pending_fetches.is_empty() and _pending_objdata.is_empty()):
+	if _backend_provider == null or (_pending_fetches.is_empty() and _pending_objdata.is_empty() and not _pending_mb):
 		return
 	var results: Array = _backend_provider.poll_ready()
 	if results.is_empty():
@@ -958,6 +994,16 @@ func _process(_delta: float) -> void:
 		# `source` may be absent (faked sessions in harnesses) — "".
 		var src: String = String(r.get("source", ""))
 		var kind: String = String(r.get("kind", "window"))
+		if kind == "mb":
+			# D85: the full-listing job settled — the pending flag clears
+			# either way and the panel decides what to do with the outcome
+			# (entries ride along on success, empty on failure).
+			_pending_mb = false
+			var entries: Array = []
+			if ok:
+				entries = r["entries"]
+			horizons_catalog_settled.emit(ok, msg, entries)
+			continue
 		if kind == "objdata":
 			_pending_objdata.erase(id) # no-op when the id is not tracked
 			# The physical metadata rides along (nil where Horizons reported
