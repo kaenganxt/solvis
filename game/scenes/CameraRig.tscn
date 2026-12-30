@@ -9,9 +9,9 @@ script = ExtResource("1")
 current = true
 fov = 60.0
 near = 0.05
-far = 200000.0
+far = 300000.0
 
 [node name="FreeCamera" type="Camera3D" parent="."]
 fov = 60.0
 near = 0.05
-far = 200000.0
+far = 300000.0

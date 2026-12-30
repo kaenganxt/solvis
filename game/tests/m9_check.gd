@@ -166,7 +166,9 @@ func _test_progress_and_errors() -> void:
 	var req: Array = fake.seen_requests[0]
 	_check(int(req[0][0]) == Mock.EARTH and req[3] == "1d",
 		"request_window got [399] and step '1d' (StepPolicy ladder default)")
-	_check(abs(float(req[1]) - Mock.J2000) < 1e-6 and abs(float(req[2]) - (Mock.J2000 + 7.0)) < 1e-6,
+	# The scene opens at the wall clock (D90), so the default window bounds
+	# track sim_jd() — compare against it, not against the old J2000 default.
+	_check(abs(float(req[1]) - sys.sim_jd()) < 1e-6 and abs(float(req[2]) - (sys.sim_jd() + 7.0)) < 1e-6,
 		"window bounds are sim_jd() .. +7 d (blank fields default)")
 
 	# Settle as an offline disk-cache serve; mark Earth known so the scene's

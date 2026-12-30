@@ -445,11 +445,18 @@ func _test_scene_integration() -> void:
 	if ctl == null or ui == null:
 		return
 
-	# 2. Opening state: paused at J2000, scene in step (frame-stable default).
+	# 2. Opening state: PAUSED at the wall clock — the scene adopts "now" at
+	#    startup (D90; the sim opened at year 2000, user-reported). The
+	#    controller's OWN default stays J2000 (group (c) pins that); the scene
+	#    jumps before the HUD is built. Mock and backend unix_to_jd agree to
+	#    1e-9 d (group (b)), so the tolerance only covers wall-clock drift
+	#    between the scene's jump and this read.
+	var now_jd = _mock.unix_to_jd(Time.get_unix_time_from_system()) # untyped: dynamic call
 	_check(ctl.is_paused(), "scene clock opens paused")
-	_check(absf(ctl.current_jd() - Mock.J2000) < 1e-9
-		and absf(float(sys.get("_jd")) - Mock.J2000) < 1e-9,
-		"scene clock and scene instant both at J2000")
+	_check(absf(ctl.current_jd() - now_jd) < 10.0
+		and absf(float(sys.get("_jd")) - now_jd) < 10.0,
+		"scene clock and scene instant both at the wall clock (gap %.4f d)"
+		% absf(ctl.current_jd() - now_jd))
 
 	# 3. Wiring: controller.set_date() flows through time_changed -> the
 	#    scene's set_time_jd() (positions recompute; _jd tracks).

@@ -9,7 +9,7 @@ with the camera following any object or free-roaming.
 adapter, rendering, time system + UI, camera rig, object management, robustness
 (retry/backoff, progress UI), and polish: Solar System Scope texture set
 (CC BY 4.0, `game/assets/textures/` + `CREDITS.md`), axial tilt + spin, Sun
-glow shader, and the display-options HUD (size multiplier, label/orbit
+glow shader, and the display-options HUD (size factor, label/orbit
 toggles). Linux only for now; `solvis-core` is kept WASM-safe for a future
 web path.
 

@@ -98,6 +98,12 @@ signal camera_moved(pos: Vector3)
 ## (target/distance), so the camera HUD can sync.
 signal mode_changed(new_mode: String)
 signal follow_changed(id: int, distance: float)
+## Fired when mouse look changes the free camera's ORIENTATION (yaw/pitch)
+## without moving it — SolarSystem3D connects this to its label re-placement:
+## the labels ride screen-up of the camera basis, and `camera_moved`'s
+## position guard never fires for a pure rotation (user report 2026-12-30:
+## mouse look left the planet labels stuck while WASD moved them).
+signal camera_rotated()
 
 var mode := MODE_FOLLOW
 var follow_id := NO_FOLLOW_TARGET # parked (no body tracked)
@@ -303,9 +309,13 @@ func step_transition(dt: float) -> void:
 ## forward axis counter-clockwise about the ecliptic normal — dragging right
 ## (screen +x) therefore DEcreases yaw, same sign convention as the old rig).
 func apply_look(dx: float, dy: float) -> void:
+	var prev_yaw := _yaw
+	var prev_pitch := _pitch
 	_yaw -= dx * MOUSE_LOOK_SENSITIVITY
 	_pitch = clampf(_pitch - dy * MOUSE_LOOK_SENSITIVITY, -MAX_PITCH, MAX_PITCH)
 	_free_camera.basis = _free_basis()
+	if _yaw != prev_yaw or _pitch != prev_pitch:
+		camera_rotated.emit() # orientation changed without position (D90)
 
 ## The free camera's basis in the ecliptic frame: yaw about scene +Z, pitch
 ## toward scene +Z. Hand-derived orthonormal right-handed basis (the camera

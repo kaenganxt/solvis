@@ -5,7 +5,8 @@ extends SceneTree
 ## no pixels (render_smoke.gd covers the visual side of the rig).
 ##
 ##   (a) CameraRig.tscn structure: rig + follow "Camera" + "FreeCamera"
-##       (Camera3D, fov 60 / near 0.05 / far 200 000), follow camera current
+##       (Camera3D, fov 60 / near 0.05 / far 300 000 — D90 resized it from
+##       200 000 for the wall-clock opening epoch), follow camera current
 ##       at startup; the scene binds its `_state_units` as the rig's body
 ##       provider (rig.body_position == scene._state_units).
 ##   (b) Standalone rig (fake provider): follow-snap lands the camera exactly
@@ -300,6 +301,11 @@ func _test_free_camera(rig) -> void:
 
 	# Mouse look: dragging right (screen +x) DEcreases yaw, swinging the
 	# forward axis toward -Y — the ecliptic "right" of a +X view.
+	# D90: a pure rotation must also announce itself via `camera_rotated` —
+	# `camera_moved`'s position guard stays silent for a look, so the scene's
+	# label re-placement rides this signal.
+	var rotations := [0]
+	rig.camera_rotated.connect(func(): rotations[0] += 1)
 	var yaw0: float = float(rig.get("_yaw"))
 	rig.apply_look(100.0, 0.0)
 	var fwd: Vector3 = free_cam.basis * Vector3(0.0, 0.0, -1.0)
@@ -307,6 +313,7 @@ func _test_free_camera(rig) -> void:
 		"apply_look right-turns the ecliptic yaw (%.4f rad)" % float(rig.get("_yaw")))
 	_check(fwd.y < -0.2 and absf(fwd.z) < 1e-5,
 		"right-turn swings the forward axis toward -Y, level (y %.3f z %.3f)" % [fwd.y, fwd.z])
+	_check(rotations[0] == 1, "apply_look emits camera_rotated for a real rotation")
 
 	# FLIGHT movement: pitch up 0.25 rad, then one second of W (local -Z)
 	# flies along the view direction in FULL 3D — the camera CLIMBS out of
@@ -329,6 +336,11 @@ func _test_free_camera(rig) -> void:
 	fwd = free_cam.basis * Vector3(0.0, 0.0, -1.0)
 	_check(fwd.z > 0.9,
 		"clamped pitch points the forward axis at the ecliptic normal (z %.3f)" % fwd.z)
+	# Zero delta (yaw unchanged, pitch already at the clamp): no announcement —
+	# the scene's label re-placement stays frame-stable (D55 discipline).
+	rig.apply_look(0.0, 0.0)
+	_check(rotations[0] == 3,
+		"two real looks emitted twice; apply_look(0, 0) emits nothing (%d)" % rotations[0])
 
 	# ESC hands control back to follow mode (capture release hatch).
 	var esc := InputEventKey.new()
@@ -425,6 +437,18 @@ func _test_scene_integration() -> void:
 	_check(earth_pos.distance_to(earth_state - _sys.camera_position_units()) < 1e-3,
 		"body locals recomputed against the new anchor")
 
+	# 4b. Mouse look re-places the labels (D90): a pure rotation never fires
+	#     camera_moved (position-gated), but camera_rotated does — the labels
+	#     ride screen-up of the FREE camera's basis while free mode is active.
+	rig.set_mode("free")
+	var sun_label: Label3D = _sys.get_body_label(Mock.SUN)
+	var label_before: Vector3 = sun_label.position
+	rig.apply_look(200.0, -100.0) # yaw -0.5 rad + pitch +0.25 rad
+	_check(sun_label.position.distance_to(label_before) > 1e-3,
+		"mouse look re-places the labels (camera_rotated wiring, D90)")
+	rig.set_mode("follow")
+	_sys._refresh_positions() # labels re-place against the follow camera again
+
 	# 5. Panel wiring — button -> rig, rig -> widgets (no-signal sync, D56).
 	var btn = ui.get("_mode_button")
 	var slider = ui.get("_distance_slider")
@@ -463,14 +487,18 @@ func _test_extremes() -> void:
 		return
 	var cam = _sys.active_camera()
 
-	# 1. Far plane covers 2x the Pluto-range geometry (camera-relative: the
-	#    worst |body - camera| is bounded by ~2x the farthest body radius).
+	# 1. Far plane covers 2x the outermost-body range at the CURRENT epoch
+	#    (camera-relative: the worst |body - camera| is bounded by ~2x the
+	#    farthest body's heliocentric distance). D90: the scene opens at the
+	#    wall clock, so the outermost mock body is Voyager's linear drift
+	#    (~102k u in 2026, ~147k u at the 1960 window edge — far 300 000
+	#    covers 2x of the window worst case, not just the opening instant).
 	var max_dist := 0.0
 	for id in Mock.ORDER:
 		var p: Vector3 = _sys._state_units(id) # explicit type: := cannot infer
 		max_dist = maxf(max_dist, p.length())
 	_check(cam.far > 2.0 * max_dist,
-		"far plane %s covers 2x the Pluto range (%s u)" % [str(cam.far), str(max_dist)])
+		"far plane %s covers 2x the outermost-body range (%s u)" % [str(cam.far), str(max_dist)])
 
 	# 2. Focus-snap + zoom on EVERY catalog body: snap lands exactly on the
 	#    body; zoom lands exactly at body + dir*10 000 u; no look_at crashes

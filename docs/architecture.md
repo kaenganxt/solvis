@@ -226,13 +226,19 @@ touches it off the main thread.
   camera, body local position = P_body − P_cam (f64 → f32), so float32
   transforms stay accurate near the camera even at Pluto-range distances.
   **1 Godot unit = 100 000 km** (`KM_PER_UNIT`); body radii = real km ÷
-  KM_PER_UNIT × `SIZE_EXAGGERATION` (50) × the user's size multiplier,
-  clamped to `MIN_RADIUS_UNITS` (0.5) … `MAX_RADIUS_UNITS` (100) so small
-  bodies stay visible and the Sun never dwarfs the inner orbits (D48/D83).
-- **Time (D54/D55/D57)** — JD-based sim clock (`time_controller.gd`), opens
-  **paused at J2000 (noon)**, emits `time_changed(jd)` only when the instant
-  actually changes; injectable time provider — the Rust static conversions
-  when the extension is registered, else the engine-UTC `Time` API mock.
+  KM_PER_UNIT × the size factor — the display slider's value IS the total
+  factor (`1×` = true real-world size, default `50×` = `SIZE_EXAGGERATION`,
+  D90) — clamped between a factor-scaled visibility floor (`MIN_RADIUS_UNITS`
+  at 50×, 0.01 u at 1×) and `MAX_RADIUS_UNITS` (100) so small bodies stay
+  visible and the Sun never dwarfs the inner orbits (D48/D83/D90).
+- **Time (D54/D55/D57, D90)** — JD-based sim clock (`time_controller.gd`);
+  the controller itself opens **paused at J2000 (noon)** (the harnesses pin
+  that), but the **scene adopts the wall clock at startup** — `jump_to_now()`
+  after the `time_changed` wiring and before the HUD is built, so the date
+  readout opens on *today* (still paused, window-clamped per D2) — and emits
+  `time_changed(jd)` only when the instant actually changes; injectable time
+  provider — the Rust static conversions when the extension is registered,
+  else the engine-UTC `Time` API mock.
   Speed ladder 1× … 10⁷× (8 presets); real-time mode tracks the wall clock
   as UTC ≈ TDB (ΔT ≈ 70 s ≪ sample-grid resolution — D54; the `VEC_DELTA_T`
   correction is deferred — see PLAN.md). Window clamped to 1960–2035 (D2).
@@ -244,7 +250,10 @@ touches it off the main thread.
   "floor"; up = scene +Z, `ECLIPTIC_UP`) — follow views hold a constant
   **35° elevation** over the ecliptic; the free camera is a full-3D **flight
   camera** (WASD flies along the view direction, mouse look with ±89° pitch
-  clamp, ESC releases mouse capture). `focus_body(id)` lands the camera
+  clamp, ESC releases mouse capture; both cameras' far plane is 300 000 u —
+  D90 resized it from 200 000 because the wall-clock opening epoch puts the
+  outermost mock body, Voyager's linear drift, at ~147k u heliocentric at
+  the 1960 window edge). `focus_body(id)` lands the camera
   **outside** the body at `max(radius × 4, 20 u)` (D69). Orbit meshes are
   baked camera-relative once and **translated** (not re-sampled) on camera
   moves (D62).
@@ -262,11 +271,13 @@ touches it off the main thread.
   Moon **geocentric** (Earth-centred ellipse translated by Earth's current
   position — D46); re-baked at native cadence when a mission window settles
   (D82).
-- **Labels (D71/D73/D80)** — billboarded `Label3D`s that **scale with the
+- **Labels (D71/D73/D80, D91)** — billboarded `Label3D`s that **scale with the
   body** (`pixel_size = max(0.02, r × 0.008)` at font size 32), placed along
   the **active camera's screen-up** at `r + max(standoff, text height)`,
   `no_depth_test` on; reparented to the universe root so a body's spin basis
-  never rotates them.
+  never rotates them. Re-placed on every camera move **and every mouse look**:
+  the rig's `camera_rotated` signal covers pure rotations, which `camera_moved`
+  (position-gated, D55) never fires for.
 - **UI (D56/D67/D78/D83)** — four code-built `CanvasLayer` HUDs, one per
   screen corner, **anchored** (not positioned) so they track window resizes,
   with autowrapped status text that re-pins its bottom edge: **time**
@@ -279,8 +290,8 @@ touches it off the main thread.
   — disk-cached, alias-widened matching, D85/D86) with `meta()`
   validation + OBJ_DATA auto-fetch, mission-window lazy fetch with
   indeterminate progress bar — D66/D76/D77/D82), **display** top-right
-  (size multiplier, label/orbit toggles AND-composed with layer state —
-  D83).
+  (size factor 1×–200×, default 50× — D90; label/orbit toggles AND-composed
+  with layer state — D83).
 - **Catalog scope (D70)** — 12 mock bodies / 11 backend catalog bodies: the
   Earth–Moon barycenter (id 3) is a reference point, not a body, and is
   excluded from every selectable catalog and from search & add. The D85

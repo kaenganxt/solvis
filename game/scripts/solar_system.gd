@@ -23,8 +23,10 @@ class_name SolarSystem3D
 ##
 ## Distances use KM_PER_UNIT (1 unit = 100 000 km) to keep solar-system ranges
 ## in a float32-friendly few-hundred-to-tens-of-thousands of units; body radii
-## are multiplied by SIZE_EXAGGERATION and clamped between MIN_RADIUS_UNITS
-## and MAX_RADIUS_UNITS so small bodies stay visible and the Sun stays sane.
+## are scaled by the size factor — the display panel's slider value IS the
+## total factor (1x = true real-world size, 50 = the default exaggeration,
+## D90) — and clamped between a factor-scaled visibility floor and
+## MAX_RADIUS_UNITS, so small bodies stay visible and the Sun stays sane.
 ##
 ## M8 (object management): ALL ephemeris/catalog data access goes through the
 ## injectable *ephemeris provider* (D64 interface, formalised here):
@@ -49,7 +51,7 @@ const MockEphemerisProviderScript := preload("res://scripts/mock_ephemeris_provi
 ## a ClassDB.class_exists guard, on first user opt-in.
 const BackendProviderPath := "res://scripts/backend_ephemeris_provider.gd"
 const UiObjectPanelScript := preload("res://scripts/ui_object_panel.gd")
-## M10: the display-options HUD (size multiplier + label/orbit toggles) and
+## M10: the display-options HUD (size factor + label/orbit toggles) and
 ## the Sun glow shader. Shaders are plain resources (not global script
 ## classes), so a preload is safe here — the editor-cache concern that
 ## governs the SCRIPT preloads above does not apply.
@@ -97,18 +99,23 @@ const CameraRigScene := preload("res://scenes/CameraRig.tscn")
 const UiCameraPanelScript := preload("res://scripts/ui_camera_panel.gd")
 
 const KM_PER_UNIT := 100000.0
-## Size exaggeration — revised 20 -> 50 after the rendering smoke test showed
-## planets sub-pixel at system-view distances (render-smoke write-up:
-## docs/architecture.md §6; D48 revision). 50 puts Earth ~2-3 px in the default
-## framing and ~78 px in an Earth close-up. The ceiling is the Moon: its
-## geocentric orbit LINE has radius ~3.84 units, so Earth's rendered radius
-## (3.19 at EXAG 50) must stay comfortably inside it or the Moon's orbit stops
-## reading as an orbit around Earth.
+## Default size factor — the display slider's value IS the total factor now
+## (D90: 1x = true real-world size), and 50x is the opening default: revised
+## 20 -> 50 after the rendering smoke test showed planets sub-pixel at
+## system-view distances (render-smoke write-up: docs/architecture.md §6;
+## D48 revision). 50 puts Earth ~2-3 px in the default framing and ~78 px in
+## an Earth close-up. The visual ceiling is the Moon: its geocentric orbit
+## LINE has radius ~3.84 units, so Earth's rendered radius (3.19 at the
+## default 50x) must stay comfortably inside it or the Moon's orbit stops
+## reading as an orbit around Earth — the slider may push past that by user
+## choice (200x max); the default stays inside.
 const SIZE_EXAGGERATION := 50.0
 const MIN_RADIUS_UNITS := 0.5
 ## Upper clamp — without it the Sun (6.96 units real) renders 348 units at
-## EXAG 50, dwarfing Mercury's orbit. 100 units keeps the Sun a dominant but
-## sane glowing disc (~118 px tall in the default framing).
+## the default factor, dwarfing Mercury's orbit. 100 units keeps the Sun a
+## dominant but sane glowing disc (~118 px tall in the default framing).
+## The factor stays exact for every body except the two the cap saturates:
+## the Sun from ~14.4x and Jupiter from ~143x (6.96 / 0.699 units real).
 const MAX_RADIUS_UNITS := 100.0
 
 ## Focus landing distance: focusing a body lands the camera at
@@ -146,8 +153,9 @@ var _orbit_nodes := {} # id -> MeshInstance3D (translated, not rebuilt, on camer
 var _camera_units := Vector3.ZERO # last camera position we rendered against
 var _jd := Mock.J2000
 var _built := false # _ready() guard: building must be idempotent
-## M6 time system: JD sim clock (paused at J2000 by default) + HUD panel.
-## Untyped — the harnesses reach them dynamically, same as everything else here.
+## M6 time system: JD sim clock (paused; the SCENE adopts the wall clock at
+## startup — see _ready, D90) + HUD panel. Untyped — the harnesses reach them
+## dynamically, same as everything else here.
 var _time_controller # TimeController instance
 var _time_ui # UiTimePanel instance
 ## M7 camera rig + HUD panel (same untyped convention as the M6 pair).
@@ -164,12 +172,17 @@ var _pending_fetches := [] # ids with an in-flight mission-window job (M8 lazy f
 var _pending_objdata := [] # ids with an in-flight OBJ_DATA physical-data job (M10; same drain)
 var _pending_mb := false # D85: an in-flight full-MB-listing job (singleton — a flag, not an id list; same drain)
 var _object_ui # UiObjectPanel instance
-## M10 display options (ui_display_panel.gd drives these): a multiplier on
-## the rendered body radii (MIN/MAX clamps stay in force), plus the global
-## label / orbit-line visibility switches — both composed with the per-layer
-## state in set_layer_visible.
+## M10 display options (ui_display_panel.gd drives these): the size factor
+## on the rendered body radii (D90: the slider value IS the total factor —
+## 1x = true size, 50 = the default exaggeration; the visibility floor and
+## the MAX clamp stay in force), plus the global label / orbit-line
+## visibility switches — both composed with the per-layer state in
+## set_layer_visible.
 var _display_ui # UiDisplayPanel instance
-var _size_multiplier := 1.0
+## Baked default (50 = the panel's pinned SIZE_DEFAULT): the opening frame
+## matches the panel's push even before _sync_widgets() runs, and a scene
+## built without the panel still renders the familiar exaggerated sizes.
+var _size_multiplier := 50.0
 var _labels_visible := true
 var _orbits_visible := true
 
@@ -188,22 +201,27 @@ func _ready() -> void:
 		return
 	_built = true
 	_build()
-	# Default view: J2000, camera pulled back to frame the inner system.
+	# Default view: camera pulled back to frame the inner system.
 	# Framing tuned so the Sun's 100-unit disc sits fully inside the 60 deg
 	# vertical FOV (centre ~25 deg off-axis) while Earth/Venus/inner orbits
 	# stay in frame too (Earth ~27 deg off-axis); planets read as a few pixels'
 	# coloured dots here — labels become readable in close-up/focus mode (M7).
-	set_time_jd(Mock.J2000)
 	_set_camera_position_units(Vector3(0.0, 600.0, 1290.0))
 	_refresh_positions()
-	## M6: time system. The controller is constructed PAUSED at J2000 and its
-	## `time_changed` signal is wired straight into `set_time_jd()` — the scene
-	## never learns how the instant was produced (scrub / speed / wall clock).
-	## Paused-by-default keeps the opening view (and the harnesses) frame-stable.
+	## M6: time system. The controller is constructed PAUSED — its own opening
+	## instant stays J2000 (the harnesses construct it directly and pin that;
+	## D90) — and its `time_changed` signal is wired straight into
+	## `set_time_jd()`; the scene never learns how the instant was produced
+	## (scrub / speed / wall clock). The SCENE then adopts the wall clock via
+	## `jump_to_now()` BEFORE the time HUD is built — the panel's _ready reads
+	## the controller's instant for the date label, so the HUD opens showing
+	## TODAY (user report 2026-12-30: the sim opened at year 2000). The jump
+	## stays paused (frame-stable opening view) and window-clamped (D2).
 	_time_controller = TimeControllerScript.new()
 	_time_controller.name = "TimeController"
 	add_child(_time_controller)
 	_time_controller.time_changed.connect(set_time_jd)
+	_time_controller.jump_to_now() # emits time_changed -> set_time_jd(now)
 	_time_ui = UiTimePanelScript.new()
 	_time_ui.name = "TimeUI"
 	_time_ui.controller = _time_controller
@@ -221,7 +239,7 @@ func _ready() -> void:
 	_object_ui.name = "ObjectUI"
 	_object_ui.scene = self
 	add_child(_object_ui)
-	## M10: display-options HUD (size multiplier + label/orbit toggles),
+	## M10: display-options HUD (size factor + label/orbit toggles),
 	## top-right corner — the object panel owns bottom-right (same injection
 	## pattern). Its _sync_widgets() pushes the pinned defaults into this
 	## scene, so the opening frame is identical to the pre-M10 baseline.
@@ -248,6 +266,7 @@ func _build() -> void:
 	_camera_rig = rig
 	_camera_rig.bind_body_provider(Callable(self, "_state_units"))
 	_camera_rig.camera_moved.connect(_on_camera_moved)
+	_camera_rig.camera_rotated.connect(_on_camera_rotated)
 
 	# Sun light: an omni light at the origin, kept as the semantic anchor for
 	# "the Sun emits light" (and asserted by the m5 harness). NOTE: in this
@@ -415,20 +434,27 @@ func _add_body(id: int, meta: Dictionary = {}) -> void:
 		node.visible = false
 		label.visible = false
 
-## Rendered radius in units: real km → units, × exaggeration × the M10 size
-## multiplier, clamped between MIN_RADIUS_UNITS (spacecraft/tiny moons stay
-## visible) and MAX_RADIUS_UNITS (the Sun must not dwarf the inner orbits).
+## Rendered radius in units: real km → units, × the size factor — the display
+## slider's value IS the total factor (D90: 1x = true real-world size, 50 =
+## the default exaggeration) — clamped between a factor-scaled visibility
+## floor and MAX_RADIUS_UNITS (the Sun must not dwarf the inner orbits).
+## The floor scales WITH the factor (MIN_RADIUS_UNITS at the default 50x,
+## 0.01 u at 1x): the opening frame stays byte-identical to the pre-D90
+## baseline, and 1x keeps every planet at its true rendered size (Earth
+## 0.064 u, Moon 0.017 u, Jupiter 0.70 u, Sun 6.96 u — all unclamped) while
+## tiny bodies (Voyager 1e-6 u) keep a visible floor instead of vanishing.
 ## `meta` radius_km may be nil (Option<f64>, D39) — nil/absent reads as 0.0
-## and clamps to the minimum.
+## and clamps to the floor.
 func _radius_units(id: int, meta: Dictionary = {}) -> float:
 	return _radius_units_km(_meta_radius(id, meta))
 
 func _radius_units_km(km: float) -> float:
 	var real := km / KM_PER_UNIT
-	return clampf(real * SIZE_EXAGGERATION * _size_multiplier, MIN_RADIUS_UNITS, MAX_RADIUS_UNITS)
+	return clampf(_size_multiplier * real,
+		MIN_RADIUS_UNITS * _size_multiplier / SIZE_EXAGGERATION, MAX_RADIUS_UNITS)
 
 ## Apply a rendered radius (units) to a body record: mesh radii + label pixel
-## size + standoff. Shared by the build path, the M10 size multiplier and the
+## size + standoff. Shared by the build path, the M10 size factor and the
 ## OBJ_DATA update path — one formula, three callers. Text height = font_size
 ## × pixel_size, scaled with the body radius (floor 0.64 u): height = 32 ×
 ## max(0.02, 0.008 × r) = max(0.64, 0.256 × r) (D73). Standoff above the
@@ -652,6 +678,15 @@ func _on_camera_moved(pos: Vector3) -> void:
 	_refresh_positions()
 	_place_labels() # labels ride screen-up of the new camera pose (D73)
 
+## The rig's mouse-look handler (D90): a rotation changes the camera BASIS
+## without moving it, so `camera_moved` — position-gated by the D55
+## frame-stability discipline — never fires for a pure look. But the labels
+## ride screen-up of the camera basis and must be re-placed (user report
+## 2026-12-30: mouse look left the planet labels stuck while WASD, which
+## moves, re-placed them).
+func _on_camera_rotated() -> void:
+	_place_labels()
+
 ## Translate every orbit-line node by -delta (the bake is camera-relative:
 ## world pos = camera + node_offset + vertex must stay the true orbit point).
 func _shift_orbit_lines(delta: Vector3) -> void:
@@ -822,10 +857,12 @@ func set_layer_visible(layer: String, on: bool) -> void:
 
 # --- M10 display options (driven by ui_display_panel.gd) -----------------------
 
-## Size multiplier on every rendered body radius (the display panel's slider):
-## recomputes each mesh's radii and the label sizes/standoffs (MIN/MAX radius
-## clamps stay in force — tiny bodies never vanish, the Sun never dwarfs the
-## inner orbits) and re-places the labels.
+## Total size factor on every rendered body radius (the display panel's
+## slider — D90: 1x = true real-world size, 50 = the default exaggeration,
+## 200 = the ceiling): recomputes each mesh's radii and the label sizes/
+## standoffs (the factor-scaled visibility floor and the MAX radius clamp
+## stay in force — tiny bodies never vanish, the Sun never dwarfs the inner
+## orbits) and re-places the labels.
 func set_size_multiplier(m: float) -> void:
 	_size_multiplier = maxf(m, 0.01)
 	for id in _bodies:

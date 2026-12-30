@@ -6,8 +6,10 @@ class_name UiDisplayPanel
 ## (the scene is injected as an untyped var BEFORE add_child; the harness
 ## reaches the widgets through the `_`-prefixed members). Three sections:
 ##
-##   - size    HSlider 0.25–4.0 (step 0.05): a MULTIPLIER on the rendered
-##             body radii (scene.set_size_multiplier). The scene's MIN/MAX
+##   - size    HSlider 1–200 (step 1): the TOTAL size factor on the rendered
+##             body radii (scene.set_size_multiplier — D90: 1x = true
+##             real-world size, 50x = the opening default, 200x = the
+##             ceiling). The scene's factor-scaled visibility floor and MAX
 ##             radius clamps stay in force, so tiny bodies never vanish and
 ##             the Sun never dwarfs the inner orbits at any setting.
 ##   - labels  CheckBox, default ON: shows/hides every body label
@@ -38,12 +40,14 @@ const PANEL_WIDTH := 224.0
 const PANEL_HEIGHT := 150.0
 const MARGIN := 16.0
 
-## Size-multiplier slider bounds (the scene clamps the RESULT radius
-## between MIN_RADIUS_UNITS and MAX_RADIUS_UNITS regardless).
-const SIZE_MIN := 0.25
-const SIZE_MAX := 4.0
-const SIZE_STEP := 0.05
-const SIZE_DEFAULT := 1.0
+## Size-factor slider bounds (D90: the value IS the total factor — 1x = true
+## real-world size, 50x = the opening default, 200x = the old effective
+## ceiling 50×4.0). The scene clamps the RESULT radius between its
+## factor-scaled visibility floor and MAX_RADIUS_UNITS regardless.
+const SIZE_MIN := 1.0
+const SIZE_MAX := 200.0
+const SIZE_STEP := 1.0
+const SIZE_DEFAULT := 50.0
 
 var _root: VBoxContainer
 var _size_slider: HSlider
@@ -73,7 +77,7 @@ func _build() -> void:
 	_root.name = "DisplayControls"
 	add_child(_root)
 
-	# --- size multiplier ------------------------------------------------------
+	# --- size factor (D90: the value IS the total factor) ----------------------
 	_size_slider = HSlider.new()
 	_size_slider.name = "SizeSlider"
 	_size_slider.min_value = SIZE_MIN
@@ -84,9 +88,10 @@ func _build() -> void:
 
 	_size_label = Label.new()
 	_size_label.name = "SizeLabel"
-	# %.2f is in this build's safe format family (AGENTS.md §4: %e/.3e are
-	# parse errors; %f-variants and %d/%s are fine).
-	_size_label.text = "Body size ×%.2f" % SIZE_DEFAULT
+	# %.0f is in this build's safe format family (AGENTS.md §4: %e/.3e are
+	# parse errors; %f-variants and %d/%s are fine). The slider steps by 1,
+	# so whole-number factors read cleanly.
+	_size_label.text = "Body size ×%.0f" % SIZE_DEFAULT
 	_root.add_child(_size_label)
 
 	# --- label / orbit toggles -------------------------------------------------
@@ -120,7 +125,7 @@ func _sync_widgets() -> void:
 
 func _on_size_changed(value: float) -> void:
 	scene.set_size_multiplier(value)
-	_size_label.text = "Body size ×%.2f" % value
+	_size_label.text = "Body size ×%.0f" % value
 
 func _on_labels_toggled(on: bool) -> void:
 	scene.set_labels_visible(on)

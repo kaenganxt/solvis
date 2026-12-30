@@ -450,8 +450,13 @@ func _test_scene_panel() -> void:
 	sys.set_layer_visible("spacecraft", true)
 	_check(probe.visible, "layer restored for the runtime-added body")
 
-	# Public M8 API surface.
-	_check(sys.sim_jd() == Mock.J2000, "sim_jd() == J2000 (paused clock default)")
+	# Public M8 API surface. Opening epoch (D90): the scene adopts the wall
+	# clock at startup (paused), in step with its controller — well past the
+	# J2000 epoch the pre-fix default sat on.
+	var ctl = sys.get("_time_controller")
+	_check(ctl != null and absf(sys.sim_jd() - float(ctl.current_jd())) < 1e-9
+		and sys.sim_jd() > Mock.J2000 + 3650.0,
+		"sim_jd() opens at the wall clock (paused; in step with the controller)")
 	var body_ids = sys.body_ids()
 	_check(body_ids.size() == 13 and body_ids[body_ids.size() - 1] == 1234567,
 		"body_ids(): 12 catalog + 1 external, sorted")
@@ -679,7 +684,8 @@ func _test_objdata_flow() -> void:
 	_check(added, "OBJ_DATA success settle adds the body (physical_data_settled -> panel)")
 	_check(sys3.get_body_label(probe).text == "Test Probe A", "added body carries the fetched name")
 	_check(status.text.find("Added") >= 0, "status reports the added body")
-	# 1200 km -> 1200/100000 * 50 * 1.0 = 0.6 units (inside the 0.5..100 clamp).
+	# 1200 km -> 1200/100000 * 50 = 0.6 units (total factor 50, inside the
+	# floor..100 clamp — D90's formula leaves this pin byte-identical).
 	var rec = sys3.get("_bodies").get(probe)
 	_check(rec != null and absf(float(rec["radius_units"]) - 0.6) < 0.001,
 		"mesh radius from the fetched radius_km (0.6 units, unclamped)")
