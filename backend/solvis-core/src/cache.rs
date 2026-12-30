@@ -13,7 +13,7 @@
 //!
 //! On `wasm32-unknown-unknown` the `fs` feature stays off and only
 //! [`MemoryCache`] compiles; the plan's follow-up is an OPFS-backed tier
-//! with the same interface (see PLAN.md §5).
+//! with the same interface (future work — see CHANGELOG.md, M3 line).
 //!
 //! Neither cache evicts on its own: the window set is bounded by the default
 //! 1960–2035 view and the adaptive step policy, which is deliberately small.

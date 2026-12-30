@@ -1,5 +1,5 @@
 extends SceneTree
-## M7 headless verification harness (PLAN.md §8 "Camera rig"): structure,
+## M7 headless verification harness (CHANGELOG.md, M7 "Camera rig"): structure,
 ## follow/free modes, spring smoothing, animated focus transitions, the camera
 ## HUD panel, and scale handling at the extremes — all pure logic/structure,
 ## no pixels (render_smoke.gd covers the visual side of the rig).

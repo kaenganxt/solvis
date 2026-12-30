@@ -1,6 +1,6 @@
 extends CanvasLayer
 class_name UiCameraPanel
-## M7 camera HUD (PLAN.md §7 "UI panels"): a CanvasLayer companion to
+## M7 camera HUD (docs/architecture.md §5 "UI"): a CanvasLayer companion to
 ## ui_time_panel.gd (same pattern — the rig/controller is injected as an
 ## untyped var BEFORE add_child; the harness reaches the widgets through the
 ## `_`-prefixed members). Controls:

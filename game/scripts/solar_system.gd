@@ -2,12 +2,12 @@ extends Node3D
 class_name SolarSystem3D
 ## M5 rendering pipeline: camera-relative bodies, sun/lighting, size
 ## exaggeration, orbit lines and labels — driven by mock/static ephemeris data
-## (PLAN.md §8, "verified with mock/static data first"). M7 adds the camera
+## (CHANGELOG.md, M5 — "verified with mock/static data first"). M7 adds the camera
 ## rig (CameraRig.tscn): follow/free modes, spring smoothing, animated focus
 ## transitions — the rig drives camera motion and this scene re-anchors
 ## geometry on every `camera_moved` announcement.
 ##
-## Coordinate scheme (PLAN.md §4 + camera-relative anchor decision):
+## Coordinate scheme (docs/architecture.md §3 + camera-relative anchor D47):
 ##   - All physics (Julian Date, state vectors, orbit shapes) is computed in
 ##     f64 in kilometres. Nothing large is ever stored in a float32 transform.
 ##   - `UniverseRoot` is a Node3D whose `global_position` tracks the camera
@@ -27,7 +27,7 @@ class_name SolarSystem3D
 ## and MAX_RADIUS_UNITS so small bodies stay visible and the Sun stays sane.
 ##
 ## M8 (object management): ALL ephemeris/catalog data access goes through the
-## injectable *ephemeris provider* (PLAN.md §11 interface, formalised here):
+## injectable *ephemeris provider* (D64 interface, formalised here):
 ## mock_ephemeris_provider.gd by default (D49 — deterministic, offline, no
 ## worker), backend_ephemeris_provider.gd when the panel's add-by-ID flow
 ## opts in (runtime-loaded, never auto-selected: SolvisBackend.new() spawns
@@ -68,7 +68,7 @@ signal mission_finished(id: int, ok: bool, message: String, source: String)
 signal fetch_progress(pending: int)
 
 ## M10: emitted when an OBJ_DATA physical-properties fetch settles (the
-## add-by-ID path for catalog-external ids — PLAN.md §8 M10). `meta` carries
+## add-by-ID path for catalog-external ids — M10, D82). `meta` carries
 ## {name, radius_km, axial_tilt_deg, spin_period_hr} on success (nil where
 ## Horizons reported nothing) and {} on failure; the panel turns it into an
 ## add/update or a status message. Like mission_finished this is poll-driven
@@ -90,8 +90,8 @@ const UiCameraPanelScript := preload("res://scripts/ui_camera_panel.gd")
 
 const KM_PER_UNIT := 100000.0
 ## Size exaggeration — revised 20 -> 50 after the rendering smoke test showed
-## planets sub-pixel at system-view distances (PLAN.md §8 "Rendering smoke
-## test", §11 follow-ups; D48 revision). 50 puts Earth ~2-3 px in the default
+## planets sub-pixel at system-view distances (render-smoke write-up:
+## docs/architecture.md §6; D48 revision). 50 puts Earth ~2-3 px in the default
 ## framing and ~78 px in an Earth close-up. The ceiling is the Moon: its
 ## geocentric orbit LINE has radius ~3.84 units, so Earth's rendered radius
 ## (3.19 at EXAG 50) must stay comfortably inside it or the Moon's orbit stops
@@ -784,7 +784,7 @@ func layer_of_body(id: int) -> String:
 func catalog_entries() -> Array:
 	return _provider.catalog_view()
 
-## Layer visibility toggle (PLAN.md §7: planets default-on; moons; spacecraft).
+## Layer visibility toggle (D67: planets default-on; moons; spacecraft).
 ## Hides/shows the bodies of that layer AND their orbit lines; bodies added
 ## later honour the state at build time (see _add_body). M10: labels and
 ## orbit lines compose the layer state with the GLOBAL display switches
@@ -905,7 +905,7 @@ func pending_fetch_count() -> int:
 
 ## Submit a non-blocking OBJ_DATA physical-properties fetch (radius / axial
 ## tilt / spin period) for `id` — M10's add-by-ID path for catalog-external
-## bodies (PLAN.md §8 M10). Returns the number of jobs enqueued (1) or 0 when
+## bodies (M10, D82). Returns the number of jobs enqueued (1) or 0 when
 ## nothing could be submitted: no backend session, a session without the
 ## method (harness fakes — m9's FakeBackend predates M10), or the extension
 ## refusing the id (the Earth–Moon barycentre, id 3 — D70: a reference point,

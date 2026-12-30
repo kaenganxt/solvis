@@ -1,6 +1,6 @@
 extends RefCounted
 ## Mock ephemeris provider — the mock-first (D49) implementation of the
-## formalised ephemeris provider interface (PLAN.md §11, closed by M8).
+## formalised ephemeris provider interface (D64, closed by M8).
 ##
 ## The interface (implemented identically by backend_ephemeris_provider.gd):
 ##

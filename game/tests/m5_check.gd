@@ -1,6 +1,6 @@
 extends SceneTree
 ## M5 headless verification harness ("verified with mock/static data first",
-## PLAN.md §8). Two groups — all pure logic / structure, no pixels:
+## CHANGELOG.md M5). Two groups — all pure logic / structure, no pixels:
 ##
 ##   (a) mock_ephemeris.gd — window shape (monotonic times, 6-float states),
 ##       Sun at origin, Earth ~1 AU, Moon bound to Earth. Interpolation is

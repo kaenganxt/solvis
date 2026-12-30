@@ -1,7 +1,7 @@
 extends RefCounted
 class_name MockEphemeris
 ## Synthetic ephemeris data for the M5 rendering pipeline ("verified with
-## mock/static data first", PLAN.md §8).
+## mock/static data first", CHANGELOG.md M5).
 ##
 ## No network, no Rust: analytic Keplerian orbits with real-ish semimajor
 ## axes, periods, phases and inclinations (J2000 epoch). The public shapes

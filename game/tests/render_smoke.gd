@@ -24,7 +24,7 @@ extends SceneTree
 ##                       rig glides the camera in and parks it looking at the
 ##                       body (transition + spring + look_at, real frames).
 ##
-## Run (Xvfb + software GL; see PLAN.md §8 "Rendering smoke test"):
+## Run (Xvfb + software GL; see docs/architecture.md §6):
 ##   LIBGL_ALWAYS_SOFTWARE=1 xvfb-run -a -s "-screen 0 1600x900x24" \
 ##     godot --path game --display-driver x11 --rendering-driver opengl3 \
 ##     --script res://tests/render_smoke.gd

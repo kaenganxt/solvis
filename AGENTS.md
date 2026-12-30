@@ -2,17 +2,21 @@
 
 Operational guide for anyone (agent or human) working in this repository.
 
-**Document ownership** — the two documents divide the knowledge base; neither
-duplicates the other:
+**Document ownership** — the documents divide the knowledge base; none
+duplicates another:
 
 | Content | Lives in |
 |---|---|
-| Goal, decisions (D1–D67), Horizons API reconnaissance, architecture, milestones & completion state, changelog, open items | `PLAN.md` |
+| Goal, repository layout, architecture, GDExtension API, Godot-side design, verification write-up, risks | `docs/architecture.md` |
+| Decision record (D1–D83, stable numbers cited across the repo) | `docs/decisions.md` |
+| NASA JPL Horizons API reconnaissance (load-bearing traps + fixtures) | `docs/horizons-api.md` |
+| Milestone history + change log | `CHANGELOG.md` |
+| Future improvements / open items | `PLAN.md` |
 | Working rules (W1–W3), Godot 4.8 engine quirks, hard constraints, build & verification commands | **this file** |
 
-When you discover a new engine quirk → record it in §4 below (add a PLAN.md §10
-changelog line only if it changed milestone behaviour). When you make a new design
-decision → add a row to the PLAN.md §2 table (next free `D` number).
+When you discover a new engine quirk → record it in §4 below (add a CHANGELOG.md
+line only if it changed milestone behaviour). When you make a new design
+decision → add a row to the `docs/decisions.md` table (next free `D` number).
 
 ## 1. Project in one paragraph
 
@@ -20,8 +24,9 @@ Solar system visualization: **Godot 4.8** (GDScript — rendering, time, camera,
 + a **Rust backend** compiled as a GDExtension (`libsolvis.so`), streaming real
 trajectory data from the NASA JPL Horizons API. The scene runs by default on a
 mock ephemeris (analytic Kepler orbits, J2000 elements); live data is opt-in per
-object. Details: PLAN.md §1 (goal), §2 (decisions), §3 (API findings),
-§4 (architecture), §6 (GDExtension API), §7 (Godot-side design).
+object. Details: `docs/architecture.md` (goal §1, architecture §3, GDExtension
+API §4, Godot-side design §5); decisions: `docs/decisions.md`; API traps:
+`docs/horizons-api.md`.
 
 ## 2. Repository map
 
@@ -40,12 +45,14 @@ solvis/
 │   │                  panel_layout_probe.gd, sphere_probe.gd (kept diagnostics)
 │   ├── assets/        textures/ (Solar System Scope set, CC BY 4.0 + CREDITS.md)
 │   └── shaders/       sun_glow.gdshader (Sun glow, unshaded spatial)
+├── docs/              architecture.md / decisions.md / horizons-api.md
 ├── scripts/           check.sh — all verification gates in one command (§6)
 ├── godot-docs/        local Godot 4.8 docs reference (untracked, 459 MB)
+├── CHANGELOG.md       milestone history + change log
 └── PLAN.md / AGENTS.md / README.md / LICENSE / .editorconfig / .gitignore
 ```
 
-Annotated file-level tree: PLAN.md §5.
+Annotated file-level tree: `docs/architecture.md` §2.
 
 ## 3. Working rules (W1–W3)
 
@@ -183,8 +190,8 @@ here before writing GDScript against "what the docs say".
 
 ## 5. Hard constraints (never violate)
 
-Short form with references; the full rationale lives in PLAN.md (§2 decisions,
-§3 Horizons API reconnaissance).
+Short form with references; the full rationale lives in `docs/decisions.md`
+(D-numbers) and `docs/horizons-api.md`.
 
 1. **Never enable the `double-precision` godot-rust feature** (D5) — the 4.8 Arch
    runtime is single-precision; enabling it triggers a fatal Variant-layout
@@ -209,7 +216,7 @@ Short form with references; the full rationale lives in PLAN.md (§2 decisions,
    `jd_to_date`, `unix_to_jd`, `jd_to_unix`, `jd_to_datetime`), and Lagrange
    interpolation only in `solvis-core/src/interp.rs` + `cargo test`. No GDScript
    ports of either.
-7. **Horizons API traps are load-bearing** (PLAN.md §3) — Moon=**301** (bare
+7. **Horizons API traps are load-bearing** (`docs/horizons-api.md`) — Moon=**301** (bare
    `400` is asteroid *Ducrosa*), heliocentric needs `CENTER=@10` (bare `10` is the
    Caussols observatory site), the window param is `STOP_TIME` (not `END_TIME`),
    the VECTORS CSV is a compact 11-column layout, and `OBJ_DATA` physical data
@@ -280,7 +287,7 @@ cargo run -p solvis-cli -- --help                            # backend pipeline 
 **Clippy quirk (verified 2026-12-29):** the `--` separator before `-D warnings`
 is load-bearing — cargo-clippy 0.1.98 forwards a bare `-D` to its internal
 `cargo check` invocation, which rejects it (`unexpected argument '-D'`).
-Lint flags must go after `--`. (Older PLAN.md changelog lines cite the bare
+Lint flags must go after `--`. (Older CHANGELOG.md lines cite the bare
 form; the `--` form is the one that actually runs.)
 
 Offline tests use the recorded fixtures in `backend/solvis-core/fixtures/`
@@ -289,21 +296,21 @@ Offline tests use the recorded fixtures in `backend/solvis-core/fixtures/`
 ### One command
 
 `./scripts/check.sh` runs every gate above in order (build → clippy → test →
-wasm → editor import → m5–m8 → render smoke), collects pass/fail per step, and
+wasm → editor import → m5–m9 → render smoke), collects pass/fail per step, and
 exits non-zero if anything failed. `--skip-render` omits the visual gate. The
 script is the executable mirror of this section — when a command changes here,
 change it there too.
 
 ## 7. Definition of done (per change / milestone)
 
-The standing gate set every milestone in PLAN.md §8 was closed with:
+The standing gate set every milestone (M1–M10, `CHANGELOG.md`) was closed with:
 
 1. Editor import pass: **0 errors**.
 2. All `m*_check.gd` gates: **exit 0**.
 3. `render_smoke.gd`: **RENDER OK** (all frames, verified by eye).
 4. `cargo build -p solvis-gdext`: **zero warnings**; `solvis-core` tests green;
    clippy clean; wasm check clean when core changed.
-5. Record the outcome: PLAN.md §8 milestone state + §10 changelog line; new
-   decisions → PLAN.md §2 table; new engine quirks → §4 here.
+5. Record the outcome: a `CHANGELOG.md` line; new decisions → `docs/decisions.md`
+   table; new engine quirks → §4 here.
 6. **Commit** the finished change — house-style message (imperative subject,
    `D`-number reference, paragraphed body); don't push unless explicitly asked.

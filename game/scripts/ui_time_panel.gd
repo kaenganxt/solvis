@@ -1,11 +1,11 @@
 extends CanvasLayer
 class_name UiTimePanel
-## M6 time-control UI (PLAN.md §7 "UI panels: time controls"): a HUD CanvasLayer
+## M6 time-control UI (docs/architecture.md §5 "UI"): a HUD CanvasLayer
 ## (default layer 1 — drawn above the 3D scene) driving the TimeController:
 ##
 ##   - date readout      "YYYY-MM-DD HH:MM:SS UT" (updated on every time change)
 ##   - Play/Pause        toggle button (text flips with controller state)
-##   - speed presets     OptionButton 1× … 10⁷× (PLAN.md §7 ladder)
+##   - speed presets     OptionButton 1× … 10⁷× (D55 ladder)
 ##   - Realtime toggle   wall-clock mode (D54: UTC ≈ TDB); disables speed/pause
 ##   - date picker       LineEdit "YYYY-MM-DD" + Go (Enter also submits),
 ##                       range-validated here — time.rs itself does not validate

@@ -1,5 +1,5 @@
 extends SceneTree
-## M9 headless verification harness (PLAN.md §8, "Robustness": rate-limit
+## M9 headless verification harness (CHANGELOG.md, M9, "Robustness": rate-limit
 ## backoff, offline cache fallback, error surfacing, progress indicators).
 ## Two groups:
 ##

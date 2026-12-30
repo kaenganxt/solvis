@@ -1,5 +1,5 @@
 extends SceneTree
-## M6 headless verification harness (PLAN.md §8, "Time system + UI panels").
+## M6 headless verification harness (CHANGELOG.md, M6 "Time system + UI panels").
 ## Five groups:
 ##
 ##   (a) time provider (mock) — mirror of the backend/solvis-core/src/time.rs
@@ -228,7 +228,7 @@ func _test_controller() -> void:
 	_check(ctl.date_string() == "2000-01-01 12:00:00",
 		"date_string() at J2000 is noon (got '%s')" % ctl.date_string())
 
-	# Speed ladder: 1x .. 1e7 (PLAN.md §7), and the advance math.
+	# Speed ladder: 1x .. 1e7 (D55), and the advance math.
 	var presets: Array = TimeControllerScript.SPEED_PRESETS
 	_check(presets.size() == 8 and absf(float(presets[0]) - 1.0) < 1e-9
 		and absf(float(presets[7]) - 10000000.0) < 1e-9,

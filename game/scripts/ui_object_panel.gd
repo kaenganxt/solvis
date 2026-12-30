@@ -1,6 +1,6 @@
 extends CanvasLayer
 class_name UiObjectPanel
-## M8 object-management HUD (PLAN.md §7 "UI panels", §8 milestone M8): a
+## M8 object-management HUD (docs/architecture.md §5 "UI"; milestone M8): a
 ## CanvasLayer companion to ui_time_panel.gd / ui_camera_panel.gd (same
 ## pattern — the scene is injected as an untyped var BEFORE add_child; the
 ## harness reaches the widgets through the `_`-prefixed members). Sections:

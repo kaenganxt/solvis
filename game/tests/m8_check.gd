@@ -1,9 +1,9 @@
 extends SceneTree
-## M8 headless verification harness (PLAN.md §8, "Object management UI +
+## M8 headless verification harness (CHANGELOG.md, M8, "Object management UI +
 ## spacecraft"). Five groups:
 ##
 ##   (a) mock ephemeris provider — the formalised provider interface
-##       (PLAN.md §11) against mock_ephemeris.gd: catalog order/view,
+##       (D64) against mock_ephemeris.gd: catalog order/view,
 ##       state delegation, unknown-id guards, window_snapshot layout
 ##       (D37/D40), orbit geometry, layer mapping.
 ##   (b) backend ephemeris provider — same interface against the LIVE

@@ -27,15 +27,22 @@ godot --path game
 
 The scene runs on a built-in mock ephemeris (analytic Kepler orbits) by default;
 live Horizons data is opt-in per object via the in-game "add by ID" panel — the
-backend session never auto-starts (PLAN.md D65).
+backend session never auto-starts (decision D65, `docs/decisions.md`).
 
 All verification gates (backend tests, headless checks, visual smoke test) run
 with one command: `./scripts/check.sh` — see AGENTS.md §6–§7.
 
 ## Docs
 
-- [`PLAN.md`](PLAN.md) — canonical status file: decisions (D1–D83), Horizons API
-  reconnaissance, architecture, milestones, changelog, open items.
+- [`docs/architecture.md`](docs/architecture.md) — goal, repository layout,
+  system architecture, GDExtension API, Godot-side design, verification, risks.
+- [`docs/decisions.md`](docs/decisions.md) — the decision record (D1–D83,
+  stable numbers cited across the repo).
+- [`docs/horizons-api.md`](docs/horizons-api.md) — NASA JPL Horizons API
+  reconnaissance: the load-bearing traps every backend workaround encapsulates.
+- [`CHANGELOG.md`](CHANGELOG.md) — milestone history (M1–M10) + full change log.
+- [`PLAN.md`](PLAN.md) — future improvements / open items (all milestones
+  complete).
 - [`AGENTS.md`](AGENTS.md) — working rules (W1–W3), Godot 4.8 engine quirks,
   hard constraints, build & verification commands. **Read this before changing
   code** — this build deviates from upstream Godot documentation in many ways.

@@ -1,6 +1,6 @@
 extends Node
 class_name TimeController
-## M6 simulation clock (PLAN.md §7 "Time"): a JD-based clock that owns the
+## M6 simulation clock (docs/architecture.md §5 "Time"): a JD-based clock that owns the
 ## sim instant and pushes it into the scene via `time_changed(jd)`; the
 ## SolarSystem3D scene connects that signal to its `set_time_jd()` and never
 ## needs to know how time was produced (scrub, speed, or wall clock).
@@ -28,12 +28,13 @@ class_name TimeController
 ##     concern; for now the clock stops at the edges).
 ##   - Paused (the default — deterministic J2000 opening view, and it keeps
 ##     the m5/m6 harnesses frame-stable): `_process` emits nothing.
-##   - Speed presets 1× … 10⁷× (PLAN.md §7): 1× = real time, 10⁷× ≈ 115.7
+##   - Speed presets 1× … 10⁷× (D55): 1× = real time, 10⁷× ≈ 115.7
 ##     sim days per real second.
 ##   - Real-time mode (D54): `_jd` tracks the system wall clock —
 ##     `Time.get_unix_time_from_system()` is UTC, and UTC ≈ TDB to within
 ##     ~70 s at this epoch, far below the 1-day planet / 1-hour moon sample
-##     grids. A `VEC_DELTA_T` correction is deferred; recorded in PLAN.md.
+##     grids. A `VEC_DELTA_T` correction is deferred; recorded in PLAN.md
+##     (Future improvements).
 ##
 ## Emission discipline (D55): `time_changed` fires ONLY when the instant
 ## actually changes (play/scrub/real-time), so a paused clock is silent and
@@ -53,7 +54,7 @@ const SECS_PER_DAY := 86400.0
 const WINDOW_START := "1960-01-01"
 const WINDOW_END := "2035-01-01"
 
-## Speed ladder 1× … 10⁷× (PLAN.md §7 "speed presets"). Index 0 = real time.
+## Speed ladder 1× … 10⁷× (D55). Index 0 = real time.
 const SPEED_PRESETS := [1.0, 10.0, 100.0, 1000.0, 10000.0, 100000.0, 1000000.0, 10000000.0]
 
 var _provider # injected, or auto-selected in _init (see below)

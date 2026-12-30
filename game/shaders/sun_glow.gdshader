@@ -1,4 +1,4 @@
-// Sun glow shader (M10, PLAN.md §8). Spatial, UNSHADED: in this Godot 4.8
+// Sun glow shader (M10, D81). Spatial, UNSHADED: in this Godot 4.8
 // build shaded materials receive zero light contribution under every
 // OmniLight3D configuration (probe-verified, D52/AGENTS.md §4) — the same
 // trick the planets' palette albedo uses. `render_mode unshaded` keeps the

@@ -1,7 +1,7 @@
 # Pinned Rust toolchain for the Solvis backend workspace (reproducibility).
 #
 # Why a pin: the godot-rust 0.5.6 bindings + the vendored Godot 4.8 API dumps
-# (D5/D6) are validated against this toolchain; PLAN.md D5 records
+# (D5/D6) are validated against this toolchain; docs/decisions.md D5 records
 # "rust >= 1.94 (have 1.98.1)". A future stable could surface new clippy
 # diagnostics — and the standing bar is `clippy -D warnings` (AGENTS.md §6).
 #
@@ -11,7 +11,7 @@
 #     --target wasm32-unknown-unknown
 #
 # To bump deliberately: change `channel` below, re-run the gates
-# (./scripts/check.sh), and update PLAN.md D5.
+# (./scripts/check.sh), and update docs/decisions.md D5.
 
 [toolchain]
 channel = "1.98.1"

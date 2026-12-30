@@ -1,10 +1,10 @@
 extends CanvasLayer
 class_name UiDisplayPanel
-## M10 display-options HUD (PLAN.md §7 sketch "size / label / orbit display
-## options", §8 milestone M10): a CanvasLayer companion to ui_time_panel.gd /
-## ui_camera_panel.gd / ui_object_panel.gd — same pattern (the scene is
-## injected as an untyped var BEFORE add_child; the harness reaches the
-## widgets through the `_`-prefixed members). Three sections:
+## M10 display-options HUD (D83; docs/architecture.md §5 "UI" — the "size /
+## label / orbit display options" sketch item): a CanvasLayer companion to
+## ui_time_panel.gd / ui_camera_panel.gd / ui_object_panel.gd — same pattern
+## (the scene is injected as an untyped var BEFORE add_child; the harness
+## reaches the widgets through the `_`-prefixed members). Three sections:
 ##
 ##   - size    HSlider 0.25–4.0 (step 0.05): a MULTIPLIER on the rendered
 ##             body radii (scene.set_size_multiplier). The scene's MIN/MAX

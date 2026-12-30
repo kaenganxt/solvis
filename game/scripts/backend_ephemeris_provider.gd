@@ -1,6 +1,6 @@
 extends RefCounted
 ## Backend ephemeris provider — the live-data implementation of the
-## formalised ephemeris provider interface (PLAN.md §11, closed by M8).
+## formalised ephemeris provider interface (D64, closed by M8).
 ## Implements exactly the same methods as mock_ephemeris_provider.gd, plus
 ## the M8 mission-window session operations (`meta`, `request_window`,
 ## `poll_ready`, `window_snapshot` passthroughs) that the object panel drives.
@@ -212,7 +212,7 @@ func request_window(ids: Array, t0: float, t1: float, step: String) -> int:
 
 ## --- M10: physical-data fetch -------------------------------------------------
 
-## OBJ_DATA fetch passthrough (PLAN.md §8 M10). Returns the job id (> 0) or
+## OBJ_DATA fetch passthrough (M10, D82). Returns the job id (> 0) or
 ## 0 when the extension refuses the id — EMB-3 (the Earth–Moon barycentre)
 ## is refused at submit (D70: it is a reference point, not a body, and a
 ## live probe showed its OBJ_DATA would parse a name, so the guard is

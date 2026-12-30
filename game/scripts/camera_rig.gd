@@ -1,6 +1,6 @@
 extends Node3D
 class_name CameraRig
-## M7 camera rig (PLAN.md §7 "Cameras"): owns the scene's cameras and drives
+## M7 camera rig (docs/architecture.md §5 "Cameras"): owns the scene's cameras and drives
 ## the camera-relative rendering anchor from `SolarSystem3D`.
 ##
 ## Two camera *modes* (one node each, from CameraRig.tscn):
@@ -28,7 +28,7 @@ class_name CameraRig
 ##     pulls fresh positions every frame, so it never needs to know about
 ##     ephemeris/time. The harness binds a fake provider.
 ##
-## Probes behind the numbers (game/probes history, PLAN.md §2 W3):
+## Probes behind the numbers (game/probes history; AGENTS.md §3 W3):
 ##   - The scene's ecliptic IS the scene X–Y plane (mock orbits live in it;
 ##     z = out-of-plane), while Godot's up convention is +Y — a direction IN
 ##     that plane. Using Vector3.UP for camera aim/orientation tilts every
