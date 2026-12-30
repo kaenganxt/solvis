@@ -91,6 +91,9 @@ class FakeBackend:
 	func has(id: int) -> bool:
 		return known.has(id)
 
+	func state_found(id: int, _jd: float) -> bool:
+		return known.has(id) # mirrors the state_at answer condition (D87 gate)
+
 	func state_at(id: int, jd: float) -> PackedFloat64Array:
 		var out := PackedFloat64Array()
 		out.resize(6)

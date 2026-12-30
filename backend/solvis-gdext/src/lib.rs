@@ -525,7 +525,15 @@ impl SolvisBackend {
         let mut d = VarDictionary::new();
         d.set("id", id);
         d.set("jd", jd);
-        let window = self.worker.cached_window(id).or_else(|| self.worker.disk_window(id));
+        // Map first, disk second (D35) — and promote a disk hit into the
+        // shared map: state_at is on the per-frame position hot path, and
+        // re-reading + re-parsing the window JSON every frame is what the
+        // promotion (cache_window) exists to prevent.
+        let window = self.worker.cached_window(id).or_else(|| {
+            let w = self.worker.disk_window(id)?;
+            self.worker.cache_window(id, &w);
+            Some(w)
+        });
         match window.and_then(|w| w.state_at(jd)) {
             Some(sv) => {
                 d.set("found", true);

@@ -61,6 +61,15 @@ func state_at(id: int, jd: float) -> PackedFloat64Array:
 		return out
 	return MockScript.state_at(id, jd)
 
+## True when this provider can answer `state_at` for the id — the mock answers
+## every catalog body (analytic Kepler), unknown ids answer six zeros, which
+## the scene's position chain treats as "not found" and serves from the scene
+## provider (the same contract the backend provider's window-backed version
+## fulfils, D87). The `jd` parameter is unused: the mock's answer never
+## depends on whether a window exists.
+func state_found(id: int, _jd: float) -> bool:
+	return has(id)
+
 ## `window_snapshot`-layout snapshot (D37/D40), cached by the inner Mock
 ## instance (see the quirk note above).
 func window(id: int) -> Dictionary:

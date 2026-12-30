@@ -33,7 +33,12 @@ Tested against the real API; these are load-bearing for the design:
 6. **⚠️ Time-window param is `STOP_TIME`, not `END_TIME`** (verified live 2026-12-28): the current
    `api/horizons.api` (revised June 2025) rejects `END_TIME` with HTTP 400 "one or more query
    parameter was not recognized". The working window is `START_TIME` / `STOP_TIME` / `STEP_SIZE`
-   (calendar `YYYY-MM-DD` or JD strings). `solvis-core::horizons` emits `stop_time`.
+   (calendar `YYYY-MM-DD` or JD strings). **⚠️ Datetime format (verified live 2026-12-30)**: the
+   space-separated form `YYYY-MM-DD HH:MM:SS` is now **rejected** (*"INPUT ERROR in VLADD … Too
+   many constants"*); the wire accepts **ISO-T** `YYYY-MM-DDTHH:MM:SS` or **date-only**
+   `YYYY-MM-DD`. `solvis-core::horizons` emits `stop_time` via `JulianDate::to_horizons_dt()`
+   (ISO-T, D89); `to_calendar_dt()` (space-separated) is the HUD display form only and never goes
+   on the wire.
 7. **⚠️ Compact CSV layout** (current API, verified 2026-12-28): the VECTORS block is an 11-column
    row, NOT the old expanded layout:
    `JDTDB(0), Calendar Date(1), X(2), Y(3), Z(4), VX(5), VY(6), VZ(7), LT(8), RG(9), RR(10)` +

@@ -151,6 +151,11 @@ func _test_mock_provider() -> void:
 		if float(unknown[i]) != 0.0:
 			zeros = false
 	_check(unknown.size() == 6 and zeros, "state_at(unknown id) -> six zeros (never crashes)")
+	# D87 gate contract: state_found tells the scene whether this provider
+	# can answer state_at — the mock answers every catalog body, and the
+	# six-zeros answer for unknown ids counts as "not found".
+	_check(mp.state_found(Mock.EARTH, Mock.J2000), "state_found(Earth): mock answers catalog bodies")
+	_check(not mp.state_found(999999, Mock.J2000), "state_found(unknown): zeros are 'not found'")
 
 	# Window snapshot layout (D37/D40): found/count/times/states/start/stop.
 	var w = mp.window(Mock.EARTH)
@@ -596,6 +601,9 @@ class ObjDataFake:
 	func meta(id: int) -> Dictionary:
 		return {"id": id, "found": false}
 
+	func state_found(_id: int, _jd: float) -> bool:
+		return false # no state_at on this fake — the scene falls back to mock
+
 	func color(id: int) -> Color:
 		return Color(0.5, 0.9, 0.5, 1.0) # external-body palette (D3)
 
@@ -756,6 +764,12 @@ class MbFake:
 	func meta(id: int) -> Dictionary:
 		return {"id": id, "found": false}
 
+	func color(_id: int) -> Color:
+		return Color(0.5, 0.9, 0.5, 1.0) # external-body palette (D3), mirrors ObjDataFake
+
+	func state_found(_id: int, _jd: float) -> bool:
+		return false # no state_at on this fake — the scene falls back to mock
+
 # --- (f) D85/D86 full-catalog warm-up (scripted fake, no network) --------------
 
 func _test_mb_catalog_flow() -> void:
@@ -854,6 +868,7 @@ func _test_mb_catalog_flow() -> void:
 		"entries": [
 			{"id": Mock.MOON, "name": "Moon", "designation": "", "aliases": "Luna"},
 			{"id": 9000001, "name": "Test Comet", "designation": "", "aliases": ""},
+			{"id": 9000003, "name": "Test Asteroid", "designation": "", "aliases": ""},
 		],
 	})
 	var landed := false
@@ -866,9 +881,45 @@ func _test_mb_catalog_flow() -> void:
 	_check(add_results.item_count == 1 and int(add_results.get_item_metadata(0)) == Mock.MOON,
 		"the current query re-scores against the listing: 'luna' -> the Moon via its alias")
 	_check(add_results.visible, "widened results are visible")
-	_check(ui4.call("_resolve_target", "luna") == Mock.MOON,
+	var r_luna: Dictionary = ui4.call("_resolve_target", "luna")
+	_check(bool(r_luna["found"]) and int(r_luna["id"]) == Mock.MOON,
 		"_resolve_target widens to the listing too ('luna' -> the Moon id)")
+	# D87 protocol: `found` separates "unresolved" from a legitimate NEGATIVE
+	# id (the old -1 sentinel collided with every spacecraft id).
+	var r_neg: Dictionary = ui4.call("_resolve_target", "-239")
+	_check(bool(r_neg["found"]) and int(r_neg["id"]) == -239,
+		"bare negative id resolves ('-239' -> -239, the MMX regression)")
+	var r_empty: Dictionary = ui4.call("_resolve_target", "")
+	_check(not bool(r_empty["found"]) and int(r_empty["hits"]) == 0,
+		"empty text -> found:false, hits:0 (not a sentinel id)")
+	var r_amb: Dictionary = ui4.call("_resolve_target", "test")
+	_check(not bool(r_amb["found"]) and int(r_amb["hits"]) >= 2,
+		"ambiguous text -> found:false with hits>1 ('test' matches the listing rows)")
 	_check(counter.n == 0, "mb settles never emit fetch_progress (M9 bar = windows only)")
+
+	# D87: OBJ_DATA failure where the listing knows the id — a spacecraft's
+	# envelope is a mission narrative (no target header, no radius lines), so
+	# the worker refuses, but the body is still addable from the listing's
+	# name and its mission window (VECTORS) is independent of OBJ_DATA. The
+	# settles are simulated directly (the drain's wire shape); the request
+	# path stays fake-free.
+	ui4.call("_on_physical_data_settled", 9000003, false,
+		"Horizons reported no physical data for this id", {})
+	_check(sys4.has_body(9000003),
+		"OBJ_DATA failure + listing knows the id -> body added from the listing")
+	_check(status.text.find("Horizons listing") >= 0,
+		"fallback status names the listing source, not the bare failure")
+	# An id the listing does NOT know keeps the plain failure report.
+	ui4.call("_on_physical_data_settled", 9000099, false,
+		"Horizons reported no physical data for this id", {})
+	_check(not sys4.has_body(9000099), "listing-unknown id: no body added")
+	_check(status.text.find("Physical data fetch failed") >= 0,
+		"listing-unknown id keeps the plain failure report")
+	# An already-rendered body is not re-added (and not re-coloured) by the
+	# fallback — it keeps its previous visuals.
+	ui4.call("_on_physical_data_settled", Mock.MOON, false, "network unreachable", {})
+	_check(status.text.find("Physical data fetch failed") >= 0,
+		"already-rendered id: fallback skips the add, failure is reported")
 
 	# (6) Warm disk cache (second scene): the synchronous read serves the
 	# listing with NO submission and NO pending job — the query re-scores

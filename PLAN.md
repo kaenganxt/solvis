@@ -9,7 +9,7 @@
 > | Content | Lives in |
 > |---|---|
 > | Goal, repository layout, system architecture, GDExtension API, Godot-side design, verification, risks | `docs/architecture.md` |
-> | Decision record (D1–D83, stable numbers cited across the repo) | `docs/decisions.md` |
+> | Decision record (D1–D89, stable numbers cited across the repo) | `docs/decisions.md` |
 > | NASA JPL Horizons API reconnaissance findings (load-bearing traps + fixtures) | `docs/horizons-api.md` |
 > | Milestone history + full change log | `CHANGELOG.md` |
 > | Working rules (W1–W3), Godot 4.8 engine quirks, build & verification commands | `AGENTS.md` |
@@ -41,3 +41,26 @@ Open points carried over from the old §11 "Open items / future work"
       (ΔT ≈ 70 s at this epoch ≈ 0.008° of Earth's orbit, far below the
       1-day planet / 1-hour Moon sample-grid resolution). Revisit only when a
       use case demands sub-minute precision.
+- [ ] **m8 gate: flaky exit-time SIGSEGV (pre-existing, ~1-in-3 runs)** —
+      `m8_check.gd` prints "ALL CHECKS PASSED" and *then* segfaults (exit 139) at
+      process exit, intermittently. It reproduces on `main` at the same rate, so it
+      is **not a regression** from any recent change. Diagnosis so far: the fault is
+      a jump into **unmapped memory** on a thread with a live `tokio-rt-worker`
+      sibling — the Horizons worker's threads outlive the GDExtension's unload at
+      shutdown (`worker.rs::spawn` discards the `JoinHandle`; nothing ever joins).
+      A minimal probe does *not* reproduce it (bare session / scene modes are both
+      clean) — it needs m8's full object churn + timing. Candidate fix: hold and
+      join the worker thread on drop, or keep the extension mapped until the worker
+      exits — **but verify godot-rust `Drop`-at-exit semantics first** (m6 already
+      leaks ObjectDB instances at exit, so the destructor may never fire). Until
+      this is fixed, a red `m8` step in `scripts/check.sh` may be this flake rather
+      than a real failure — re-run the gate before trusting a red.
+- [ ] **`state_at` disk fallback re-scans the cache dir per call for window-less
+      bodies** — the backend's `state_at` (which the per-frame `state_found` gate
+      calls, D88) falls back to `DiskCache::load_latest_for_id` on a map miss, which
+      lists the cache directory. D88's `cache_window` promotion turns a disk *hit*
+      into a map hit (one scan), but a catalog body with **no window at all** (never
+      fetched) re-scans on *every frame* for as long as a session is active. Minor
+      today (small dir, fast readdir) but it is on the per-frame hot path. Candidate
+      fixes: a negative "no window for id" cache invalidated when a window lands, or
+      a map-only `state_found` gate with the disk check confined to the value path.

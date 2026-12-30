@@ -57,8 +57,9 @@ func _init(backend = null) -> void:
 # --- ephemeris ---------------------------------------------------------------
 
 ## Interpolated state [x, y, z, vx, vy, vz] (km, km/s) at `jd`; zeros when no
-## window covers the id (the scene's static-state path handles external
-## bodies; the provider must never fail a frame).
+## window covers the id (the backend serves ONLY cached windows — map or disk
+## — D35/D58; the scene's position chain falls back to the scene provider on
+## `state_found`, D87).
 func state_at(id: int, jd: float) -> PackedFloat64Array:
 	var d = _backend.state_at(id, jd) # untyped dict -> dynamic access
 	var out := PackedFloat64Array()
@@ -71,6 +72,19 @@ func state_at(id: int, jd: float) -> PackedFloat64Array:
 		out[4] = float(d["vy"])
 		out[5] = float(d["vz"])
 	return out
+
+## True when the backend session CAN answer `state_at` for this id — a cached
+## window exists (shared map or disk), catalog membership or not. The scene's
+## position chain gates on this instead of `has()` (D87): mission-window
+## bodies are often catalog-EXTERNAL (spacecraft like MMX -239, comets added
+## via OBJ_DATA), and their windows are exactly what the backend serves;
+## conversely a catalog body with no window anywhere must fall through to the
+## scene provider — gating on `has()` alone passed while the backend answered
+## found:false, collapsing every uncached planet to the origin once a session
+## existed.
+func state_found(id: int, jd: float) -> bool:
+	var d = _backend.state_at(id, jd) # untyped dict -> dynamic access
+	return bool(d["found"])
 
 ## `window_snapshot` passthrough — the same layout the mock provider returns
 ## (D37/D40), so callers are source-agnostic.

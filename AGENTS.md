@@ -8,7 +8,7 @@ duplicates another:
 | Content | Lives in |
 |---|---|
 | Goal, repository layout, architecture, GDExtension API, Godot-side design, verification write-up, risks | `docs/architecture.md` |
-| Decision record (D1–D83, stable numbers cited across the repo) | `docs/decisions.md` |
+| Decision record (D1–D89, stable numbers cited across the repo) | `docs/decisions.md` |
 | NASA JPL Horizons API reconnaissance (load-bearing traps + fixtures) | `docs/horizons-api.md` |
 | Milestone history + change log | `CHANGELOG.md` |
 | Future improvements / open items | `PLAN.md` |

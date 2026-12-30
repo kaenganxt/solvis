@@ -34,10 +34,17 @@ class_name UiObjectPanel
 ##                      still kicks off an async OBJ_DATA physical-data fetch
 ##                      (scene tracks + polls, D30) and the body is
 ##                      added/updated from the fetched metadata via
-##                      physical_data_settled. The mission-window row
-##                      resolves THIS field's text (bare integer = id; else a
-##                      unique name/id match), so Fetch keeps working off the
-##                      same input.
+##                      physical_data_settled. D87: when OBJ_DATA reports
+##                      nothing physical (a spacecraft's mission-narrative
+##                      envelope has no `Target body name:` header and no
+##                      radius lines) but the loaded listing knows the id,
+##                      the body is added from the listing's name anyway —
+##                      the mission window (VECTORS) is unaffected by
+##                      OBJ_DATA. The mission-window row resolves THIS
+##                      field's text (bare integer = id — negatives
+##                      included, every spacecraft id is one; else a unique
+##                      name/id match), so Fetch keeps working off the same
+##                      input.
 ##                      D85/D86: a query that misses the local catalog and is
 ##                      not a bare ID opts in to the backend right here —
 ##                      ensure_backend_provider() (idempotent, user-action
@@ -397,8 +404,17 @@ func _populate_add_results(query: String) -> void:
 	elif hits == 0:
 		# D86 warm-up trigger: a miss in the local catalog that is NOT a
 		# bare ID — the query opts in to the backend (ensure runs inside
-		# _warm_full_catalog) and warms the full listing.
-		_warm_full_catalog(query)
+		# _warm_full_catalog) and warms the full listing. D87: when the
+		# warm-up itself RE-SCORES the query (the synchronous disk-cache
+		# serve), that re-score owns the list's content and visibility —
+		# RETURN here so this call's hits==0 does not stomp it (the bug:
+		# the outer hits==0 hid the freshly re-scored results of the first
+		# miss query after a cold _mb_entries). Every other warm-up outcome
+		# (skipped, in flight, async submitted) leaves the list empty for
+		# now: fall through and hide it; the async settle re-scores when
+		# the listing lands.
+		if _warm_full_catalog(query):
+			return
 	# Hidden while idle (no query / no matches): a hidden child contributes
 	# to NEITHER the container's minimum size NOR its layout (tree probe),
 	# so the panel keeps its 380px baseline until results actually appear;
@@ -419,9 +435,15 @@ func _populate_add_results(query: String) -> void:
 ## constructable (extension missing) or one without the listing methods
 ## (harness fakes) leaves the search on the local catalog; a fetch already
 ## in flight waits for its settle instead of re-submitting.
-func _warm_full_catalog(query: String) -> void:
+## Returns true ONLY when this call re-scored `query` against a just-loaded
+## listing (the synchronous disk-cache serve) — then the re-score owns
+## _add_results and the caller must not stomp it. Every other outcome
+## (listing already loaded, no session, in flight, async submitted) returns
+## false and leaves the list empty/hidden for now; the async settle
+## re-scores when the listing lands.
+func _warm_full_catalog(query: String) -> bool:
 	if not _mb_entries.is_empty():
-		return # listing already loaded — a miss is final; also stops the
+		return false # listing already loaded — a miss is final; also stops the
 		# warm-cache re-score cycle for a query nothing matches (recursion)
 	var bp = scene.backend_provider()
 	if bp == null:
@@ -432,9 +454,9 @@ func _warm_full_catalog(query: String) -> void:
 		# silently).
 		bp = scene.ensure_backend_provider()
 	if bp == null or not bp.has_method("mb_catalog"):
-		return # no session constructable, or one without the listing methods
+		return false # no session constructable, or one without the listing methods
 	if scene.pending_horizons_catalog() > 0:
-		return # a listing job is already in flight — its settle re-populates
+		return false # a listing job is already in flight — its settle re-populates
 	var cached: Array = bp.mb_catalog()
 	if not cached.is_empty():
 		_mb_entries = cached
@@ -443,9 +465,10 @@ func _warm_full_catalog(query: String) -> void:
 		# guard above: a query nothing matches re-enters the warm-up once,
 		# finds _mb_entries set, and stops there.
 		_populate_add_results(query)
-		return
+		return true # the re-score above owns the list now
 	if scene.request_horizons_catalog() > 0:
 		_status_label.text = "Searching the full Horizons catalog — results widen when the listing lands…"
+	return false # async job submitted; its settle re-scores
 
 ## The scene's poll drain announces MB-listing outcomes (D30 — poll, never
 ## signal). On success the listing supersedes the local catalog as the
@@ -505,17 +528,22 @@ func _add_body(id: int) -> void:
 		return
 	_status_label.text = "Added %s (id %d, %s) — request a mission window to animate it." % [String(m["name"]), id, String(m["kind"])]
 
-## Resolve free text to a body id (D84): a bare integer is the Horizons id
-## itself; otherwise a case-insensitive name/id match in the catalog — UNIQUE
-## only (ambiguous or empty text resolves to -1; the caller reports).
-## D85: once the full listing is loaded it supersedes the local catalog
-## here too, and the match widens to the MB rows' designation/aliases
-## ("Luna" finds the Moon, "Geocenter" finds Earth).
-func _resolve_target(text: String) -> int:
+## Resolve free text to a body id (D84, D87): a bare integer is the Horizons
+## id itself — NEGATIVES INCLUDED (every spacecraft id is negative, so the
+## old -1-sentinel-vs-`id < 0` check rejected them as "unresolved");
+## otherwise a case-insensitive name/id match in the source — UNIQUE only
+## (ambiguous or empty text is reported, never silently resolved to the
+## first hit). D85: once the full listing is loaded it supersedes the local
+## catalog here too, and the match widens to the MB rows' designation/
+## aliases ("Luna" finds the Moon, "Geocenter" finds Earth). D87: the
+## result is {id, found, hits} — `found` separates "unresolved" from a
+## legitimate negative id; `hits` lets the caller word the failure (empty
+## / no-match vs. ambiguous).
+func _resolve_target(text: String) -> Dictionary:
 	if text == "":
-		return -1
+		return {"id": -1, "found": false, "hits": 0}
 	if text.is_valid_int(): # String.is_valid_int (4.8 docs; accepts "-31")
-		return int(text)
+		return {"id": int(text), "found": true, "hits": 1}
 	var needle := text.to_lower()
 	var source: Array = _mb_entries if not _mb_entries.is_empty() else scene.catalog_entries()
 	var found := -1
@@ -531,19 +559,27 @@ func _resolve_target(text: String) -> int:
 			found = id
 			hits += 1
 	if hits == 1:
-		return found
-	return -1
+		return {"id": found, "found": true, "hits": 1}
+	return {"id": -1, "found": false, "hits": hits}
 
 # --- mission window ----------------------------------------------------------------
 
 func _on_fetch_pressed() -> void:
 	# D84: the mission-window row resolves the SEARCH field (the by-id
 	# LineEdit is gone): bare integer = the Horizons id itself; otherwise a
-	# unique catalog name/id match. Empty or ambiguous text resolves to -1.
+	# unique catalog name/id match. D87: the resolve result carries a `found`
+	# flag — the old -1-sentinel `id < 0` check conflated "unresolved" with
+	# every negative spacecraft id, so Fetch refused MMX (-239) and Voyager
+	# (-31) as "invalid". Unresolved text is reported by WHY now (empty /
+	# no-match vs. ambiguous).
 	var text := _add_search.text.strip_edges()
-	var id := _resolve_target(text)
-	if id < 0:
-		_status_label.text = "Enter a valid Horizons ID or body name first."
+	var r: Dictionary = _resolve_target(text)
+	var id: int = int(r["id"])
+	if not bool(r["found"]):
+		if int(r["hits"]) == 0:
+			_status_label.text = "Enter a valid Horizons ID or body name first."
+		else:
+			_status_label.text = "Body name '%s' matches %d entries — use the Horizons ID instead." % [text, int(r["hits"])]
 		return
 	if not scene.has_body(id):
 		_status_label.text = "Add ID %d before fetching its mission window." % id
@@ -608,15 +644,44 @@ func _on_mission_finished(id: int, ok: bool, message: String, source: String) ->
 
 # --- M10: OBJ_DATA physical-data settle -----------------------------------------
 
+## D87: the loaded listing's name for `id` — "" when the listing does not
+## know the id. The OBJ_DATA-failure fallback's name source: a spacecraft's
+## envelope is a mission narrative (no `Target body name:` header, no radius
+## lines), but the MB listing row is authoritative for id↔name.
+func _listing_name(id: int) -> String:
+	for e in _mb_entries:
+		var d: Dictionary = e
+		if int(d["id"]) == id:
+			return String(d.get("name", ""))
+	return ""
+
 ## The scene's poll drain announces OBJ_DATA outcomes (D30 — poll, never
 ## signal). On success: add the body — or UPDATE it when the id is already
 ## rendered (fresh radius / tilt / spin). The meta carries no `kind` (the
 ## provider decides the layer) and no color: the name falls back to "ID %d"
 ## when Horizons reported none (short-form responses), and the color is the
 ## backend palette's external-body green. On failure: report — the id stays
-## unrendered (or keeps its previous visuals).
+## unrendered (or keeps its previous visuals). D87 exception: when OBJ_DATA
+## reports nothing physical but the loaded listing knows the id, the body is
+## ADDED from the listing's name anyway (radius nil -> the scene clamps to
+## the minimum dot) — its mission window (VECTORS) is independent of
+## OBJ_DATA, which is the whole point of adding a spacecraft.
 func _on_physical_data_settled(id: int, ok: bool, message: String, meta: Dictionary) -> void:
 	if not ok:
+		var listing_name := _listing_name(id)
+		if listing_name != "" and not scene.has_body(id):
+			var color: Color = Color(0.5, 0.9, 0.5, 1.0) # external-body palette (D3)
+			var bp = scene.backend_provider()
+			if bp != null:
+				color = bp.color(id)
+			var add_meta: Dictionary = {
+				"name": listing_name,
+				"radius_km": null, # nil-safe (D39): clamps to the minimum dot
+				"color": {"r": color.r, "g": color.g, "b": color.b}, # D37 wire shape
+			}
+			if scene.add_body_from_meta(id, add_meta):
+				_status_label.text = "Added %s (id %d) from the Horizons listing — OBJ_DATA reported no physical data (mission-narrative envelope); request a mission window to animate it." % [listing_name, id]
+				return
 		_status_label.text = "Physical data fetch failed for ID %d: %s" % [id, message]
 		return
 	var bp = scene.backend_provider()

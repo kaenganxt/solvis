@@ -46,19 +46,22 @@ impl JulianDate {
         Some(format!("{y:04}-{m:02}-{d:02}"))
     }
 
-    /// Convert a Julian Date to a Horizons-compatible calendar datetime string
-    /// `YYYY-MM-DD HH:MM:SS` (UT).
+    /// Convert a Julian Date to a calendar datetime string
+    /// `YYYY-MM-DD HH:MM:SS` (UT) — the HUD DISPLAY format.
     ///
     /// The live Horizons API silently rejects raw Julian Date strings in
     /// `START_TIME`/`STOP_TIME` (D32: it returns a short properties-only
-    /// response with no `$$SOE` block and no error), while calendar
-    /// `YYYY-MM-DD` and `YYYY-MM-DD HH:MM:SS` both work. The adapter therefore
-    /// converts JD floats to calendar strings before querying.
-    ///
-    /// Seconds are rounded to the nearest whole second; sub-second precision
-    /// is not meaningful for ephemeris window bounds. Uses integer
-    /// `div_euclid`/`rem_euclid` on the rounded second count so the day and
-    /// time-of-day split is exact (no floating-point off-by-one at midnight).
+    /// response with no `$$SOE` block and no error), so the adapter converts
+    /// JD floats to calendar strings before querying. The space-separated
+    /// form emitted here worked when D32 was recorded (2026-12-28), but the
+    /// live API now REJECTS it (`INPUT ERROR in VLADD … Too many constants`
+    /// — the space parses as a token separator); the API wire format is
+    /// [`Self::to_horizons_dt`]'s ISO 8601 `T` form (verified live
+    /// 2026-12-30). Seconds are rounded to the nearest whole second;
+    /// sub-second precision is not meaningful for ephemeris window bounds.
+    /// Uses integer `div_euclid`/`rem_euclid` on the rounded second count
+    /// so the day and time-of-day split is exact (no floating-point
+    /// off-by-one at midnight).
     pub fn to_calendar_dt(&self) -> Option<String> {
         let secs = self.to_unix_secs().round();
         if !secs.is_finite() {
@@ -72,6 +75,33 @@ impl JulianDate {
         let mi = (secs_of_day % 3_600) / 60;
         let s = secs_of_day % 60;
         Some(format!("{y:04}-{m:02}-{d:02} {h:02}:{mi:02}:{s:02}"))
+    }
+
+    /// Convert a Julian Date to the Horizons API wire datetime
+    /// `YYYY-MM-DDTHH:MM:SS` (UT) — ISO 8601 with the `T` separator.
+    ///
+    /// Same second-rounding and Euclidean day/time split as
+    /// [`Self::to_calendar_dt`]; only the separator differs, and that is
+    /// exactly what the live API cares about: the space-separated form the
+    /// API accepted when D32 was recorded (2026-12-28) is rejected as of
+    /// 2026-12-30 (`INPUT ERROR in VLADD … Too many constants` — no ephemeris
+    /// returned), while the `T` form parses and serves real vectors (verified
+    /// live 2026-12-30 against MMX -239 and Earth 399). Date-only
+    /// `YYYY-MM-DD` also works, but loses the sub-day window bound the
+    /// mission-window row can express.
+    pub fn to_horizons_dt(&self) -> Option<String> {
+        let secs = self.to_unix_secs().round();
+        if !secs.is_finite() {
+            return None;
+        }
+        let secs_i = secs as i64;
+        let days = secs_i.div_euclid(86_400);
+        let secs_of_day = secs_i.rem_euclid(86_400);
+        let (y, m, d) = civil_from_days(days);
+        let h = secs_of_day / 3_600;
+        let mi = (secs_of_day % 3_600) / 60;
+        let s = secs_of_day % 60;
+        Some(format!("{y:04}-{m:02}-{d:02}T{h:02}:{mi:02}:{s:02}"))
     }
 }
 
@@ -183,5 +213,28 @@ mod tests {
         // 23:59:59 on that day.
         let jd2 = JulianDate::from_unix_secs(-1.0);
         assert_eq!(jd2.to_calendar_dt().unwrap(), "1969-12-31 23:59:59");
+    }
+
+    #[test]
+    fn to_horizons_dt_iso_separator() {
+        // Same instants as to_calendar_dt_midnight_and_time, ISO 8601 `T`
+        // separator — the form the live API accepts (2026-12-30).
+        let jd = JulianDate(2_451_544.5);
+        assert_eq!(jd.to_horizons_dt().unwrap(), "2000-01-01T00:00:00");
+        let jd6 = JulianDate(2_451_544.75);
+        assert_eq!(jd6.to_horizons_dt().unwrap(), "2000-01-01T06:00:00");
+        let noon = JulianDate(2_451_545.0);
+        assert_eq!(noon.to_horizons_dt().unwrap(), "2000-01-01T12:00:00");
+    }
+
+    #[test]
+    fn to_horizons_dt_before_unix_epoch_and_nonfinite() {
+        // The Euclidean day/time split carries over: pre-epoch days exact.
+        let jd = JulianDate::from_unix_secs(-86_400.0);
+        assert_eq!(jd.to_horizons_dt().unwrap(), "1969-12-31T00:00:00");
+        let jd2 = JulianDate::from_unix_secs(-1.0);
+        assert_eq!(jd2.to_horizons_dt().unwrap(), "1969-12-31T23:59:59");
+        assert!(JulianDate(f64::NAN).to_horizons_dt().is_none());
+        assert!(JulianDate(f64::INFINITY).to_horizons_dt().is_none());
     }
 }

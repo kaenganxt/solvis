@@ -177,6 +177,16 @@ impl WorkerHandle {
         self.disk.as_ref().and_then(|c| c.load_latest_for_id(id))
     }
 
+    /// Promote a window into the shared per-id map — the same promotion the
+    /// worker's window pipeline does after a disk hit (step 3 of
+    /// `process_window`, D33), so the next lookup is a map hit instead of a
+    /// disk read. `state_at` is on the per-frame position hot path; without
+    /// this, a disk-served window re-reads and re-parses its JSON on every
+    /// call.
+    pub fn cache_window(&self, id: i64, w: &EphemerisWindow) {
+        lock(&self.windows).insert(id, w.clone());
+    }
+
     /// Synchronous read of the persisted MB listing (D85): the full
     /// `COMMAND=MB` table from a previous session's disk cache, or `None`
     /// when it was never cached / the cache is unavailable. Main-thread
@@ -261,9 +271,12 @@ fn process_window(
     }
 
     // 2) JD → calendar datetime (D32: the live API silently rejects raw JD
-    //    strings in START_TIME/STOP_TIME).
-    let start = JulianDate(start_jd).to_calendar_dt();
-    let stop = JulianDate(stop_jd).to_calendar_dt();
+    //    strings in START_TIME/STOP_TIME). The ISO 8601 `T` form, not the
+    //    space-separated one D32-era code emitted: the live API now rejects
+    //    spaces in the datetime (`INPUT ERROR in VLADD … Too many constants`,
+    //    live probe 2026-12-30) while the `T` form serves real vectors.
+    let start = JulianDate(start_jd).to_horizons_dt();
+    let stop = JulianDate(stop_jd).to_horizons_dt();
     let (Some(start), Some(stop)) = (start, stop) else {
         return JobEvent::Failed {
             id,

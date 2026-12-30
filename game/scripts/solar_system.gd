@@ -703,12 +703,19 @@ func active_camera() -> Camera3D:
 	return _camera_rig.active_camera() # untyped -> dynamic dispatch
 
 ## Heliocentric state of `id` at the current _jd, in units (f64 math).
-## M8 provider chain: a live backend session (when one exists — the search & add
-## opt-in, D64) answers from its cached windows with Rust-side interpolation
-## (D58); everything else goes to the scene provider (mock by default).
+## Position chain (D87): a live backend session (when one exists — the search &
+## add opt-in, D64) answers ONLY where it actually has data — `state_found`
+## (a cached window, map or disk), not mere catalog membership. Catalog bodies
+## with no window anywhere fall through to the scene provider (mock Kepler);
+## catalog-EXTERNAL bodies whose mission window was fetched (spacecraft like
+## MMX, comets) are served by the backend — the whole point of the window row.
+## The old `has(id)` gate conflated the two: it passed for uncached catalog
+## bodies (backend found:false -> zeros, every planet collapsing to the origin
+## once a session existed) and blocked fetched external bodies (their windows
+## cached, yet the mock answered zeros).
 func _state_units(id: int) -> Vector3:
 	var st: PackedFloat64Array
-	if _backend_provider != null and _backend_provider.has(id):
+	if _backend_provider != null and _backend_provider.state_found(id, _jd):
 		st = _backend_provider.state_at(id, _jd)
 	else:
 		st = _provider.state_at(id, _jd)

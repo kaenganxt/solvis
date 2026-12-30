@@ -39,7 +39,7 @@ with one command: `./scripts/check.sh` — see AGENTS.md §6–§7.
 
 - [`docs/architecture.md`](docs/architecture.md) — goal, repository layout,
   system architecture, GDExtension API, Godot-side design, verification, risks.
-- [`docs/decisions.md`](docs/decisions.md) — the decision record (D1–D83,
+- [`docs/decisions.md`](docs/decisions.md) — the decision record (D1–D89,
   stable numbers cited across the repo).
 - [`docs/horizons-api.md`](docs/horizons-api.md) — NASA JPL Horizons API
   reconnaissance: the load-bearing traps every backend workaround encapsulates.
