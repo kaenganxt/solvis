@@ -29,10 +29,10 @@ class_name SolarSystem3D
 ## M8 (object management): ALL ephemeris/catalog data access goes through the
 ## injectable *ephemeris provider* (D64 interface, formalised here):
 ## mock_ephemeris_provider.gd by default (D49 — deterministic, offline, no
-## worker), backend_ephemeris_provider.gd when the panel's add-by-ID flow
+## worker), backend_ephemeris_provider.gd when the panel's search & add flow
 ## opts in (runtime-loaded, never auto-selected: SolvisBackend.new() spawns
 ## the Horizons worker — see D64). The scene adds the M8 HUD (layer toggles,
-## catalog browser, add-by-ID + mission-window lazy fetch) as a third
+## catalog browser, search & add + mission-window lazy fetch) as a third
 ## CanvasLayer panel, and exposes set_layer_visible()/add_body()/sim_jd()
 ## for it.
 
@@ -68,7 +68,7 @@ signal mission_finished(id: int, ok: bool, message: String, source: String)
 signal fetch_progress(pending: int)
 
 ## M10: emitted when an OBJ_DATA physical-properties fetch settles (the
-## add-by-ID path for catalog-external ids — M10, D82). `meta` carries
+## search & add path for catalog-external ids — M10, D82). `meta` carries
 ## {name, radius_km, axial_tilt_deg, spin_period_hr} on success (nil where
 ## Horizons reported nothing) and {} on failure; the panel turns it into an
 ## add/update or a status message. Like mission_finished this is poll-driven
@@ -169,7 +169,7 @@ func _init(provider = null) -> void:
 		_provider = provider
 	else:
 		# Default: the mock provider — deterministic and offline (D49). The
-		# backend provider is opt-in via the panel's add-by-ID flow (D64):
+		# backend provider is opt-in via the panel's search & add flow (D64):
 		# constructing SolvisBackend spawns the Horizons worker, so a scene
 		# built in a harness must never trigger it implicitly.
 		_provider = MockEphemerisProviderScript.new()
@@ -205,7 +205,7 @@ func _ready() -> void:
 	_camera_ui.name = "CameraUI"
 	_camera_ui.rig = _camera_rig
 	add_child(_camera_ui)
-	## M8: object-management HUD (layer toggles, catalog browser, add-by-ID +
+	## M8: object-management HUD (layer toggles, catalog browser, search & add +
 	## mission-window lazy fetch), driven against this scene (injected untyped
 	## before add_child — the M6/M7 panel pattern).
 	_object_ui = UiObjectPanelScript.new()
@@ -282,7 +282,7 @@ func _build() -> void:
 ## Build one body: sphere mesh + material + a billboarded label, parented under
 ## the universe root. Position is filled in by _refresh_positions().
 ##
-## `meta` (M8, default empty): catalog-external bodies (add-by-ID) arrive with
+## `meta` (M8, default empty): catalog-external bodies (search & add) arrive with
 ## their metadata from the backend session — {name, kind, radius_km, color:
 ## {r,g,b}} — instead of the scene provider's catalog. With a meta supplied,
 ## every visual field comes from it; otherwise from the provider. M10 extends
@@ -694,7 +694,7 @@ func active_camera() -> Camera3D:
 	return _camera_rig.active_camera() # untyped -> dynamic dispatch
 
 ## Heliocentric state of `id` at the current _jd, in units (f64 math).
-## M8 provider chain: a live backend session (when one exists — the add-by-ID
+## M8 provider chain: a live backend session (when one exists — the search & add
 ## opt-in, D64) answers from its cached windows with Rust-side interpolation
 ## (D58); everything else goes to the scene provider (mock by default).
 func _state_units(id: int) -> Vector3:
@@ -855,7 +855,7 @@ func update_body_from_meta(id: int, meta: Dictionary) -> bool:
 	_place_labels()
 	return true
 
-## Add a catalog-external body (add-by-ID flow): `meta` carries {name, kind,
+## Add a catalog-external body (search & add flow): `meta` carries {name, kind,
 ## radius_km, color: {r,g,b}} from the backend session; visuals come from the
 ## meta, position from the provider chain (_state_units). False when the id
 ## is already rendered (the panel reports "already added").
@@ -867,10 +867,10 @@ func add_body_from_meta(id: int, meta: Dictionary) -> bool:
 
 ## Lazily create the backend ephemeris session (M8 opt-in, D49/D64: the scene
 ## defaults to the mock provider; constructing SolvisBackend spawns the Horizons
-## worker, so this ONLY runs when the user adds an object by ID). Returns the
-## session, or null when the GDExtension is not registered — the panel then
-## reports "backend unavailable" instead of crashing (D57 load discipline:
-## runtime load() behind the ClassDB guard, never a preload).
+## worker, so this ONLY runs when the user adds an object via search & add).
+## Returns the session, or null when the GDExtension is not registered — the
+## panel then reports "backend unavailable" instead of crashing (D57 load
+## discipline: runtime load() behind the ClassDB guard, never a preload).
 func ensure_backend_provider():
 	if _backend_provider != null:
 		return _backend_provider
@@ -904,7 +904,7 @@ func pending_fetch_count() -> int:
 	return _pending_fetches.size()
 
 ## Submit a non-blocking OBJ_DATA physical-properties fetch (radius / axial
-## tilt / spin period) for `id` — M10's add-by-ID path for catalog-external
+## tilt / spin period) for `id` — M10's search & add path for catalog-external
 ## bodies (M10, D82). Returns the number of jobs enqueued (1) or 0 when
 ## nothing could be submitted: no backend session, a session without the
 ## method (harness fakes — m9's FakeBackend predates M10), or the extension

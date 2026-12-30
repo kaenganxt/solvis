@@ -16,19 +16,19 @@ extends SceneTree
 ##   (c) SolarSystem3D scene + UiObjectPanel integration (mock-first):
 ##       panel built with all layers on, NO implicit backend session
 ##       (D64), layer toggles via scene API AND checkbox wiring, catalog
-##       search filter + selection focus, add-by-ID input validation,
-##       add_body_from_meta meta pipeline (nil radius -> clamp), the
-##       public M8 API surface.
+##       search filter + selection focus, search & add result population
+##       (D84 — typing never opts in; selection does), add_body_from_meta
+##       meta pipeline (nil radius -> clamp), the public M8 API surface.
 ##   (d) backend mission-window flow (skipped without the extension):
-##       lazy session opt-in, add-by-ID through the panel (already-rendered
-##       status; the 400-trap press moved to the END of the group — M10
-##       turns catalog-external add-by-ID into an async OBJ_DATA fetch
+##       lazy session opt-in, search & add through the panel (already-rendered
+##       status; the 400-trap select moved to the END of the group — M10
+##       turns catalog-external adds into an async OBJ_DATA fetch
 ##       whose settle could land after the Earth window's and overwrite
 ##       the status), panel-driven Fetch with a disk-cache-covered
 ##       JD range (offline-safe), poll-to-settle, camera focus on success,
 ##       backend-served state after the window lands.
 ##   (e) M10 OBJ_DATA physical-data flow (scripted fake, NO network):
-##       add-by-ID on a catalog-external id -> request_obj_data -> poll
+##       search & add on a catalog-external id -> request_obj_data -> poll
 ##       drain -> physical_data_settled -> the panel adds (or updates) the
 ##       body from the fetched metadata; a failed OBJ_DATA (no physical
 ##       data — asteroid 400's real-world outcome) is reported and leaves
@@ -189,7 +189,7 @@ func _test_backend_provider() -> void:
 		_check(false, "backend provider constructs (SolvisBackend session)")
 		return
 
-	# meta(): the §7 add-by-ID validation — `found` flags, incl. the traps.
+	# meta(): the §7 search & add validation — `found` flags, incl. the traps.
 	var m301: Dictionary = bp.meta(Mock.MOON)
 	_check(bool(m301["found"]) and String(m301["name"]) == "Moon" and String(m301["kind"]) == "moon",
 		"meta(301) found: Moon (kind 'moon')")
@@ -360,17 +360,38 @@ func _test_scene_panel() -> void:
 	var info: Variant = ui.get("_catalog_info")
 	_check(info.text.find("Earth") >= 0, "browser info line names the focused body")
 
-	# Add-by-ID input validation (no backend needed for the syntax gates).
-	var id_edit: Variant = ui.get("_id_edit")
-	var add_btn: Variant = ui.get("_add_button")
+	# Search & add (D84): live results while typing; the backend session is
+	# created LAZILY on SELECTION only — typing/searching never opts in (D64).
+	var add_search: Variant = ui.get("_add_search")
+	var add_results: Variant = ui.get("_add_results")
 	var status: Variant = ui.get("_status_label")
-	id_edit.text = ""
-	add_btn.pressed.emit()
-	_check(status.text.find("Enter a Horizons ID") >= 0, "empty ID -> 'enter an ID' status")
-	id_edit.text = "abc"
-	add_btn.pressed.emit()
-	_check(status.text.find("integer") >= 0, "non-numeric ID -> 'integer' status")
-	_check(sys.backend_provider() == null, "validation gates run BEFORE any backend opt-in (D64 holds)")
+	add_search.text = "zzz"
+	ui.call("_on_add_search_changed", "zzz")
+	_check(add_results.item_count == 0 and not add_results.visible,
+		"non-matching query -> no results, list stays hidden")
+	_check(sys.backend_provider() == null, "searching never opts in to the backend (D64 holds)")
+	add_search.text = "moon"
+	ui.call("_on_add_search_changed", "moon")
+	_check(add_results.item_count == 1 and int(add_results.get_item_metadata(0)) == Mock.MOON,
+		"search 'moon' -> the Moon, metadata carries the id")
+	_check(add_results.visible, "results list visible while matches exist")
+	add_search.text = "399"
+	ui.call("_on_add_search_changed", "399")
+	_check(add_results.item_count == 1 and int(add_results.get_item_metadata(0)) == Mock.EARTH,
+		"search '399' matches Earth by id")
+	# Bare Horizons ID with no catalog match: an explicit Horizons-lookup
+	# result keeps catalog-EXTERNAL bodies (asteroids, comets, spacecraft)
+	# addable — the 400 trap stays reachable through the panel.
+	add_search.text = "400"
+	ui.call("_on_add_search_changed", "400")
+	_check(add_results.item_count == 1 and add_results.get_item_text(0).find("Horizons") >= 0,
+		"unmatched bare id -> one 'look it up on Horizons' result")
+	_check(int(add_results.get_item_metadata(0)) == 400, "the lookup result carries the queried id")
+	_check(sys.backend_provider() == null, "still no session after searching (selection not fired yet)")
+	# Empty query hides the list again — the idle panel keeps its baseline rect.
+	add_search.text = ""
+	ui.call("_on_add_search_changed", "")
+	_check(not add_results.visible, "empty query hides the results list")
 
 	# add_body_from_meta: the meta pipeline (name/kind/radius/color from the
 	# wire dict; nil radius clamps to MIN_RADIUS_UNITS).
@@ -402,18 +423,21 @@ func _test_scene_panel() -> void:
 	_check(sys.has_body(Mock.MOON) and not sys.has_body(400), "has_body() tracks rendered ids")
 	_check(sys.layer_of_body(400) == "", "layer_of_body(unknown) == ''")
 
-	# Add-by-ID with a REAL backend session, when the extension is registered:
-	# the 400-trap must surface as 'not found' through the panel.
+	# Selecting the lookup result runs the add flow with a REAL backend
+	# session when the extension is registered: the 400-trap must surface as
+	# 'not found' through the panel.
 	if ClassDB.class_exists("SolvisBackend"):
-		id_edit.text = "400"
-		add_btn.pressed.emit()
+		add_search.text = "400"
+		ui.call("_on_add_search_changed", "400")
+		add_results.item_selected.emit(0)
 		_check(status.text.find("not found") >= 0, "panel add(400): meta() rejects the asteroid id")
 		# M10: a catalog-external id now kicks off an async OBJ_DATA fetch
 		# instead of dead-ending — the announcement is same-frame deterministic.
 		_check(status.text.find("OBJ_DATA") >= 0, "panel add(400): physical-data fetch announced (M10)")
 	else:
-		id_edit.text = "400"
-		add_btn.pressed.emit()
+		add_search.text = "400"
+		ui.call("_on_add_search_changed", "400")
+		add_results.item_selected.emit(0)
 		_check(status.text.find("Backend unavailable") >= 0,
 			"panel add(400) without the extension: graceful 'backend unavailable'")
 
@@ -440,22 +464,23 @@ func _test_backend_flow() -> void:
 		return
 	var ui2 = sys2.get("_object_ui")
 
-	# Lazy session opt-in: created on first add-by-ID use, idempotent after.
+	# Lazy session opt-in: created on first search & add use, idempotent after.
 	var bp1 = sys2.ensure_backend_provider()
 	_check(bp1 != null, "ensure_backend_provider() constructs the session with the extension present")
 	var bp2 = sys2.ensure_backend_provider()
 	_check(bp1 == bp2 and sys2.backend_provider() == bp1, "ensure is idempotent; backend_provider() exposes the same session")
 
-	# Add-by-ID through the panel: meta() validation end to end.
-	var id_edit: Variant = ui2.get("_id_edit")
-	var add_btn: Variant = ui2.get("_add_button")
+	# Search & add through the panel: meta() validation end to end.
+	var add_search: Variant = ui2.get("_add_search")
+	var add_results: Variant = ui2.get("_add_results")
 	var status: Variant = ui2.get("_status_label")
-	# The 400 asteroid-trap press moved to the END of this group — M10 turns
-	# catalog-external add-by-ID into an async OBJ_DATA fetch whose settle
+	# The 400 asteroid-trap select moved to the END of this group — M10 turns
+	# catalog-external adds into an async OBJ_DATA fetch whose settle
 	# could land after the Earth window's and overwrite the status (see the
 	# M10 block below).
-	id_edit.text = "301"
-	add_btn.pressed.emit()
+	add_search.text = "moon"
+	ui2.call("_on_add_search_changed", "moon")
+	add_results.item_selected.emit(0)
 	_check(status.text.find("already rendered") >= 0,
 		"panel add(301): Moon is in the mock catalog -> 'already rendered'")
 	_check(sys2.has_body(Mock.MOON), "Moon stays rendered exactly once")
@@ -464,7 +489,7 @@ func _test_backend_flow() -> void:
 	# (Earth window 2000-01-01..08 @1d = JD 2451544.5..2451551.5; the panel
 	# defaults to start = sim_jd() = J2000 = 2451545.0, days 6 -> t1 2451551.0,
 	# strictly inside the cached window -> the worker serves offline).
-	id_edit.text = "399"
+	add_search.text = "399" # Fetch resolves the search field (D84)
 	var days_edit: Variant = ui2.get("_days_edit")
 	days_edit.text = "6"
 	var fetch_btn: Variant = ui2.get("_fetch_button")
@@ -499,16 +524,18 @@ func _test_backend_flow() -> void:
 	_check(v_units.length() > 1000.0 and v_units.length() < 2000.0,
 		"backend-served Earth sits at ~1500 units (~1.5e8 km, heliocentric)")
 
-	# M10: add-by-ID on a CATALOG-EXTERNAL id (400 — the asteroid trap) now
-	# kicks off an async OBJ_DATA physical-data fetch: meta() says not found,
-	# the panel submits request_obj_data (D30 — the session enqueues, the
-	# scene tracks it, _process drains it), and the settle arrives later as
-	# physical_data_settled. The press runs LAST in this group because the
+	# M10: searching a CATALOG-EXTERNAL id (400 — the asteroid trap) and
+	# selecting the Horizons-lookup result kicks off an async OBJ_DATA
+	# physical-data fetch: meta() says not found, the panel submits
+	# request_obj_data (D30 — the session enqueues, the scene tracks it,
+	# _process drains it), and the settle arrives later as
+	# physical_data_settled. The select runs LAST in this group because the
 	# settle could land at any point (offline: network error; online:
 	# Horizons answers an empty OBJ_DATA for asteroids, which the worker
 	# rejects) and would overwrite the status label the checks above pin.
-	id_edit.text = "400"
-	add_btn.pressed.emit()
+	add_search.text = "400"
+	ui2.call("_on_add_search_changed", "400")
+	add_results.item_selected.emit(0)
 	_check(status.text.find("not found") >= 0, "panel add(400): the asteroid id is rejected by meta()")
 	_check(status.text.find("OBJ_DATA") >= 0, "add(400): physical-data fetch announced (M10)")
 	_check(sys2.pending_objdata_count() == 1, "scene tracks the in-flight OBJ_DATA job")
@@ -516,11 +543,11 @@ func _test_backend_flow() -> void:
 # --- scripted fake backend session (M10 OBJ_DATA flow) -------------------------
 
 ## Stands in for backend_ephemeris_provider.gd against the D30 poll contract
-## (m9's FakeBackend pattern): the panel's add-by-ID runs ensure_backend_provider
+## (m9's FakeBackend pattern): the panel's search & add runs ensure_backend_provider
 ## -> meta / request_obj_data, and the scene's _process drain calls poll_ready /
 ## color on the session — the fake settles OBJ_DATA jobs exactly when the test
 ## wants. meta() answers found:false for every id (the catalog-external
-## stand-in the add-by-ID path needs); request_obj_data() records the
+## stand-in the search & add path needs); request_obj_data() records the
 ## submission and enqueues 1 (the extension's real guard only refuses id 3).
 class ObjDataFake:
 	var queue := [] # pending outcomes, drained by poll_ready() in order
@@ -571,13 +598,13 @@ func _test_objdata_flow() -> void:
 		_check(false, "scene builds (Sun node exists)")
 		return
 	var ui3 = sys3.get("_object_ui")
-	var id_edit: Variant = ui3.get("_id_edit")
-	var add_btn: Variant = ui3.get("_add_button")
+	var add_search: Variant = ui3.get("_add_search")
+	var add_results: Variant = ui3.get("_add_results")
 	var status: Variant = ui3.get("_status_label")
 
 	# Scripted session injected harness-side (m9's pattern — direct member
 	# assignment on the untyped scene var): ensure_backend_provider() returns
-	# it verbatim (idempotent short-circuit), so the panel's add-by-ID runs
+	# it verbatim (idempotent short-circuit), so the panel's search & add runs
 	# against the fake — no network, no extension needed.
 	var fake := ObjDataFake.new()
 	sys3._backend_provider = fake
@@ -586,8 +613,9 @@ func _test_objdata_flow() -> void:
 
 	# --- success: add the body from the fetched metadata -----------------------
 	var probe := 9000001 # fictional catalog-external id
-	id_edit.text = str(probe)
-	add_btn.pressed.emit()
+	add_search.text = str(probe) # no catalog match -> Horizons-lookup result
+	ui3.call("_on_add_search_changed", str(probe))
+	add_results.item_selected.emit(0)
 	_check(status.text.find("not found") >= 0, "add(%d): catalog-external id -> not-found status" % probe)
 	_check(status.text.find("OBJ_DATA") >= 0, "add(%d): physical-data fetch announced (M10)" % probe)
 	_check(fake.seen_requests == [probe], "scene submitted request_obj_data(%d)" % probe)
@@ -622,8 +650,9 @@ func _test_objdata_flow() -> void:
 	_check(counter.n == 0, "OBJ_DATA settles never emit fetch_progress (M9 bar = windows only)")
 
 	# --- update: a second settle for a rendered id refreshes, not duplicates ----
-	id_edit.text = str(probe)
-	add_btn.pressed.emit()
+	add_search.text = str(probe)
+	ui3.call("_on_add_search_changed", str(probe))
+	add_results.item_selected.emit(0)
 	_check(fake.seen_requests == [probe, probe], "add(%d) again: a second OBJ_DATA job is submitted" % probe)
 	fake.queue.append({
 		"id": probe, "ok": true, "message": "", "kind": "objdata",
@@ -648,8 +677,9 @@ func _test_objdata_flow() -> void:
 
 	# --- failure: reported, no body, trackers drained ---------------------------
 	var miss := 9000002 # fictional id whose OBJ_DATA answers nothing
-	id_edit.text = str(miss)
-	add_btn.pressed.emit()
+	add_search.text = str(miss)
+	ui3.call("_on_add_search_changed", str(miss))
+	add_results.item_selected.emit(0)
 	_check(status.text.find("not found") >= 0 and status.text.find("OBJ_DATA") >= 0,
 		"add(%d): fetch announced before the failure" % miss)
 	# A FAILED OBJ_DATA arrives as kind "window" (D30 wire shape) — the drain

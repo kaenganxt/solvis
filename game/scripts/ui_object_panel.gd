@@ -13,19 +13,31 @@ class_name UiObjectPanel
 ##   - catalog browser  search LineEdit + ItemList built from the scene
 ##                      provider's catalog_view(); clicking an item focuses
 ##                      the camera on that body (scene.focus_body).
-##   - add by ID        LineEdit + Add button. Validation goes through the
-##                      backend session's meta(id) `found` flag — this is the
-##                      §7 "backend-validated" check that catches the 400-is-
-##                      an-asteroid trap (and Moon-is-301, not 400). The
-##                      backend session is created LAZILY here (D49/D64:
-##                      SolvisBackend.new() spawns the Horizons worker, so
-##                      the scene never constructs it implicitly). With the
-##                      extension absent the panel reports "backend
-##                      unavailable" instead of crashing. M10: a
-##                      catalog-EXTERNAL id (found:false) now kicks off an
-##                      async OBJ_DATA physical-data fetch (scene tracks +
-##                      polls, D30) and the body is added/updated from the
-##                      fetched metadata via physical_data_settled.
+##   - search & add     search LineEdit + results ItemList (D84 — replaces
+##                      the old add-by-ID row's by-id lookup): while typing,
+##                      the scene provider's catalog is filtered live (name/id
+##                      substring, case-insensitive — the browser's semantics)
+##                      and selecting a result runs the add flow; a bare
+##                      Horizons ID that matches no catalog entry gets an
+##                      explicit "look it up on Horizons" result, so
+##                      catalog-EXTERNAL bodies (comets, asteroids,
+##                      spacecraft) stay addable. Validation still goes
+##                      through the backend session's meta(id) `found` flag —
+##                      the §7 "backend-validated" check that catches the
+##                      400-is-an-asteroid trap (and Moon-is-301, not 400).
+##                      The backend session is created LAZILY on SELECTION
+##                      (D49/D64: SolvisBackend.new() spawns the Horizons
+##                      worker, so the scene never constructs it implicitly —
+##                      typing never does). With the extension absent the
+##                      panel reports "backend unavailable" instead of
+##                      crashing. M10: a catalog-EXTERNAL id (found:false)
+##                      still kicks off an async OBJ_DATA physical-data fetch
+##                      (scene tracks + polls, D30) and the body is
+##                      added/updated from the fetched metadata via
+##                      physical_data_settled. The mission-window row
+##                      resolves THIS field's text (bare integer = id; else a
+##                      unique name/id match), so Fetch keeps working off the
+##                      same input.
 ##   - mission window   start-JD + days LineEdits + step OptionButton
 ##                      ("1d"/"1h"/"10m" — the backend StepPolicy ladder) +
 ##                      Fetch button. Submits a non-blocking request_window
@@ -41,8 +53,8 @@ class_name UiObjectPanel
 ##
 ## Sync discipline (D56): the checkboxes are the source of truth (user click
 ## -> handler -> scene); nothing writes back into them, so no
-## set_pressed_no_signal() needed here. The catalog list is rebuilt on search
-## changes (clear + re-add) — no feedback loop either.
+## set_pressed_no_signal() needed here. The catalog list AND the add-results
+## list are rebuilt on search changes (clear + re-add) — no feedback loops.
 
 ## Set by the owner (SolarSystem3D) BEFORE add_child — _ready() builds against it.
 var scene # untyped: dynamic dispatch (SolarSystem3D instance)
@@ -58,8 +70,8 @@ var _spacecraft_check: CheckBox
 var _search_edit: LineEdit
 var _catalog_list: ItemList
 var _catalog_info: Label
-var _id_edit: LineEdit
-var _add_button: Button
+var _add_search: LineEdit # D84: live search replaces the by-id LineEdit
+var _add_results: ItemList # matches while typing; hidden while idle (no min-size cost)
 var _start_edit: LineEdit
 var _days_edit: LineEdit
 var _step_button: OptionButton
@@ -90,12 +102,12 @@ func _ready() -> void:
 	_root.offset_top = -PANEL_MIN_HEIGHT
 	_root.offset_bottom = 0.0
 	_populate_catalog("")
-	_status_label.text = "Pick layers, browse the catalog, or add a body by Horizons ID."
+	_status_label.text = "Pick layers, browse the catalog, or search for a body to add."
 	# Fetch outcomes arrive as scene signals (poll-driven, D30 — no worker
 	# signals exist: the backend's Gd<T> is !Send). M9: fetch_progress drives
 	# the indeterminate progress bar; mission_finished carries the window's
 	# `source` so a disk-cache serve is distinguishable from a live fetch.
-	# M10: physical_data_settled carries OBJ_DATA outcomes (the add-by-ID
+	# M10: physical_data_settled carries OBJ_DATA outcomes (the search & add
 	# path for catalog-external ids).
 	scene.mission_finished.connect(_on_mission_finished)
 	scene.fetch_progress.connect(_on_fetch_progress)
@@ -180,21 +192,35 @@ func _build() -> void:
 	_catalog_info.custom_maximum_size = Vector2(280.0, -1.0)
 	_root.add_child(_catalog_info)
 
-	# --- add by ID -----------------------------------------------------------
-	var add_row := HBoxContainer.new()
-	add_row.name = "AddRow"
-	_root.add_child(add_row)
+	# --- search & add ---------------------------------------------------------
+	# D84: the old "add by ID" row (Horizons-ID LineEdit + Add button, lookup
+	# on press) is a live search now — results appear while typing (the
+	# catalog browser's filter pattern, D67) and selecting a result runs the
+	# add flow. The mission-window Fetch resolves this same field (bare
+	# integer = id; else a unique name/id match), so one input feeds both
+	# rows and no separate ID widget is needed.
+	_add_search = LineEdit.new()
+	_add_search.name = "AddSearch"
+	# Short enough to fit the ~284px column un-clipped (the longer
+	# "Search name or Horizons ID (e.g. Moon, 301)…" was cut at the edge —
+	# verified by eye in the render-smoke frame).
+	_add_search.placeholder_text = "Name or Horizons ID (e.g. Moon)…"
+	_add_search.text_changed.connect(_on_add_search_changed)
+	_root.add_child(_add_search)
 
-	_id_edit = LineEdit.new()
-	_id_edit.name = "IdEdit"
-	_id_edit.placeholder_text = "Horizons ID (e.g. 301 = Moon)"
-	add_row.add_child(_id_edit)
-
-	_add_button = Button.new()
-	_add_button.name = "AddButton"
-	_add_button.text = "Add"
-	_add_button.pressed.connect(_on_add_pressed)
-	add_row.add_child(_add_button)
+	_add_results = ItemList.new()
+	_add_results.name = "AddResults"
+	# An ItemList has no minimum size of its own (probe-verified: it collapses
+	# to (0,0) in a container) — the custom minimum is what makes it occupy
+	# space. Visibility alone keeps the idle panel compact: a hidden child
+	# contributes to NEITHER the container's minimum size NOR its layout
+	# (tree probe), so an empty search leaves the 380px baseline alone; when
+	# results appear the +90px rides D78's re-pin (the panel grows up, the
+	# bottom edge stays pinned). 90px ≈ 3-4 rows; more matches scroll.
+	_add_results.custom_minimum_size = Vector2(240.0, 90.0)
+	_add_results.visible = false
+	_add_results.item_selected.connect(_on_add_result_selected)
+	_root.add_child(_add_results)
 
 	# --- mission window ------------------------------------------------------
 	var window_row := HBoxContainer.new()
@@ -303,22 +329,60 @@ func _display_name(id: int) -> String:
 			return String(d["name"])
 	return "ID %d" % id
 
-# --- add by ID -------------------------------------------------------------------
+# --- search & add (D84) ----------------------------------------------------------
 
-func _on_add_pressed() -> void:
-	var text := _id_edit.text.strip_edges()
-	if text == "":
-		_status_label.text = "Enter a Horizons ID first."
+func _on_add_search_changed(text: String) -> void:
+	# Signal-argument discipline (D56 quirk class): text_changed does NOT
+	# fire on programmatic text sets in this build — on user input the
+	# argument IS the widget text, so behaviour is identical to reading the
+	# field; taking it as a parameter also lets harnesses drive this path
+	# directly via call().
+	_populate_add_results(text.strip_edges())
+
+func _populate_add_results(query: String) -> void:
+	_add_results.clear()
+	if query == "":
+		_add_results.visible = false
 		return
-	if not text.is_valid_int(): # String.is_valid_int (4.8 docs)
-		_status_label.text = "ID must be an integer (got '%s')." % text
-		return
-	var id := int(text)
+	var needle := query.to_lower()
+	var hits := 0
+	for e in scene.catalog_entries():
+		var d: Dictionary = e
+		var name := String(d["name"])
+		var id := int(d["id"])
+		if name.to_lower().contains(needle) or str(id).contains(needle):
+			_add_results.add_item("%s — %s" % [name, String(d["kind"])])
+			# Metadata rides along: the selection handler needs the id.
+			_add_results.set_item_metadata(_add_results.item_count - 1, id)
+			hits += 1
+	if hits == 0 and query.is_valid_int():
+		# No catalog match, but the query is a bare Horizons ID: offer an
+		# explicit lookup so catalog-EXTERNAL bodies (comets, asteroids,
+		# spacecraft — e.g. 400 = asteroid Ducrosa) stay addable. Selection
+		# runs the SAME add flow; meta()'s found flag decides add vs. the
+		# async OBJ_DATA fetch.
+		_add_results.add_item("Look up ID %s on Horizons" % query)
+		_add_results.set_item_metadata(_add_results.item_count - 1, int(query))
+		hits += 1
+	# Hidden while idle (no query / no matches): a hidden child contributes
+	# to NEITHER the container's minimum size NOR its layout (tree probe),
+	# so the panel keeps its 380px baseline until results actually appear;
+	# the +90px rides D78's re-pin when they do.
+	_add_results.visible = hits > 0
+
+func _on_add_result_selected(index: int) -> void:
+	var id: int = int(_add_results.get_item_metadata(index))
+	_add_body(id)
+
+## The add flow, carried over from the old by-id handler (D84): identical
+## semantics — lazy backend session, meta() validation, and the OBJ_DATA
+## fallback for catalog-EXTERNAL ids (only the status wording changed).
+func _add_body(id: int) -> void:
 	# Lazy backend session (D49/D64): null when the extension is not
 	# registered — report, never crash.
 	var bp = scene.ensure_backend_provider()
 	if bp == null:
-		_status_label.text = "Backend unavailable — add-by-ID needs the SolvisBackend extension (mock-first, D49)."
+		_status_label.text = "Backend unavailable — adding a body needs the SolvisBackend extension (mock-first, D49)."
 		return
 	# meta() is a synchronous catalog lookup (D34): the `found` flag is the
 	# §7 validation that catches e.g. 400 = asteroid Ducrosa (not Earth) and
@@ -350,14 +414,37 @@ func _on_add_pressed() -> void:
 		return
 	_status_label.text = "Added %s (id %d, %s) — request a mission window to animate it." % [String(m["name"]), id, String(m["kind"])]
 
+## Resolve free text to a body id (D84): a bare integer is the Horizons id
+## itself; otherwise a case-insensitive name/id match in the catalog — UNIQUE
+## only (ambiguous or empty text resolves to -1; the caller reports).
+func _resolve_target(text: String) -> int:
+	if text == "":
+		return -1
+	if text.is_valid_int(): # String.is_valid_int (4.8 docs; accepts "-31")
+		return int(text)
+	var needle := text.to_lower()
+	var found := -1
+	var hits := 0
+	for e in scene.catalog_entries():
+		var d: Dictionary = e
+		if String(d["name"]).to_lower().contains(needle) or str(int(d["id"])).contains(needle):
+			found = int(d["id"])
+			hits += 1
+	if hits == 1:
+		return found
+	return -1
+
 # --- mission window ----------------------------------------------------------------
 
 func _on_fetch_pressed() -> void:
-	var text := _id_edit.text.strip_edges()
-	if text == "" or not text.is_valid_int():
-		_status_label.text = "Enter a valid Horizons ID first."
+	# D84: the mission-window row resolves the SEARCH field (the by-id
+	# LineEdit is gone): bare integer = the Horizons id itself; otherwise a
+	# unique catalog name/id match. Empty or ambiguous text resolves to -1.
+	var text := _add_search.text.strip_edges()
+	var id := _resolve_target(text)
+	if id < 0:
+		_status_label.text = "Enter a valid Horizons ID or body name first."
 		return
-	var id := int(text)
 	if not scene.has_body(id):
 		_status_label.text = "Add ID %d before fetching its mission window." % id
 		return

@@ -144,6 +144,15 @@ here before writing GDScript against "what the docs say".
   limit, not "unbounded"; use `-1` for unbounded (`Vector2(280.0, -1.0)` +
   `autowrap_mode = TextServer.AUTOWRAP_WORD_SMART` wraps a label inside a capped
   width and grows it to fit — the HUD overflow guard, probe-verified, D78).
+- **Hidden children contribute to NEITHER a container's minimum size NOR its
+  layout** (tree-probe-verified: a `visible = false` child with
+  `custom_minimum_size` leaves `VBoxContainer.get_minimum_size()` untouched;
+  OUTSIDE the tree every reading is (0,0) — the probe must attach to the root
+  and let layout settle). The D84 add-results `ItemList` hides while idle, so
+  the object panel keeps its 380px baseline (D78's re-pin keys off
+  `get_minimum_size()`) until results appear. Related probe fact:
+  `String.is_valid_int()` accepts negatives (`"-31"` → true) and a leading
+  `+` (`"+31"` → true) — the D84 bare-id resolution leans on it.
 
 ### 3D & rendering deviations
 

@@ -131,7 +131,7 @@ func _test_progress_and_errors() -> void:
 	var ui = sys.get("_object_ui")
 	var bar: Variant = ui.get("_progress_bar")
 	var status: Variant = ui.get("_status_label")
-	var id_edit: Variant = ui.get("_id_edit")
+	var add_search: Variant = ui.get("_add_search") # Fetch resolves this field (D84)
 	var fetch_btn: Variant = ui.get("_fetch_button")
 	var rig = sys.get("_camera_rig")
 
@@ -155,7 +155,7 @@ func _test_progress_and_errors() -> void:
 	sys._backend_provider = fake # scripted session (harness-side injection)
 
 	# --- success flow: Earth (399), default window (now + 7 d @ 1d) ---------
-	id_edit.text = "399"
+	add_search.text = "399"
 	fetch_btn.pressed.emit()
 	_check(sys.pending_fetch_count() == 1, "submit tracks one in-flight job")
 	_check(bar.visible, "progress bar visible while the job is in flight")
@@ -188,7 +188,7 @@ func _test_progress_and_errors() -> void:
 		"provider chain switched to the session's own state (fake Earth at 1496 u)")
 
 	# --- failure WITH a cached window: the body keeps its window -----------
-	id_edit.text = str(Mock.MOON)
+	add_search.text = str(Mock.MOON)
 	fake.cached_windows[Mock.MOON] = {"found": true}
 	fetch_btn.pressed.emit()
 	_check(bar.visible and sys.pending_fetch_count() == 1, "second job in flight (bar visible)")
@@ -207,7 +207,7 @@ func _test_progress_and_errors() -> void:
 	_check(rig.follow_id == Mock.EARTH, "a failed fetch does not steal the camera focus")
 
 	# --- failure WITHOUT any cached window: plain failure report ------------
-	id_edit.text = str(Mock.MARS)
+	add_search.text = str(Mock.MARS)
 	fetch_btn.pressed.emit()
 	fake.queue.append({"id": Mock.MARS, "ok": false, "message": "no result block in response", "source": ""})
 	settled = false

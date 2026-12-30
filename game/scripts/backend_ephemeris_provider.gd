@@ -16,7 +16,7 @@ extends RefCounted
 ## unlike the STATIC time conversions, `SolvisBackend.new()` spawns the
 ## Horizons worker and touches the disk cache — so this provider is NEVER
 ## auto-selected. `SolarSystem3D` defaults to the mock provider; the backend
-## provider is created lazily on first user opt-in (the M8 add-by-ID /
+## provider is created lazily on first user opt-in (the M8 search & add /
 ## mission-window flow), which is the D49-compatible point of no return.
 ##
 ## Data notes:

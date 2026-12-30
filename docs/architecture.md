@@ -135,7 +135,7 @@ worker; completions are **polled**, never signalled — D30).
   spin are baked from OBJ_DATA into the default catalog (D80);
   `apply_obj_data` merges without ever blanking.
 - `meta(id) -> Dictionary` → one catalog entry plus `found: bool` (absent id
-  → `{id, found: false}`). The scene's add-by-ID path auto-fires
+  → `{id, found: false}`). The scene's search & add path (D84) auto-fires
   `request_obj_data(id)` on `found: false` (D82).
 
 ### Time conversions (static — spawn no worker, touch no cache; D57)
@@ -203,7 +203,7 @@ touches it off the main thread.
   wire dicts are normalised **by the provider**, so scene indexing is
   source-agnostic. The backend session is **never auto-selected, never
   preloaded** (`SolvisBackend.new()` spawns the worker eagerly) — it is
-  materialised only on user add-by-ID opt-in (`scene.ensure_backend_provider()`),
+  materialised only on user search & add opt-in (`scene.ensure_backend_provider()`),
   runtime-`load()`ed behind a `ClassDB.class_exists` guard (D57/D65).
 - **Precision (D47/D48)** — world positions computed in f64 kilometres;
   rendering via a **camera-relative anchor**: `UniverseRoot` tracks the
@@ -257,14 +257,15 @@ touches it off the main thread.
   top-left (date readout, play/pause, speed presets, realtime toggle, date
   picker + Now, timeline slider), **camera** bottom-left (free-camera toggle,
   log distance slider, target readout), **object** bottom-right (layer
-  toggles default-on, searchable catalog browser, add-by-ID with `meta()`
+  toggles default-on, searchable catalog browser, search & add (live
+  name/id filter + Horizons-lookup fallback for bare IDs, D84) with `meta()`
   validation + OBJ_DATA auto-fetch, mission-window lazy fetch with
   indeterminate progress bar — D66/D76/D77/D82), **display** top-right
   (size multiplier, label/orbit toggles AND-composed with layer state —
   D83).
 - **Catalog scope (D70)** — 12 mock bodies / 11 backend catalog bodies: the
   Earth–Moon barycenter (id 3) is a reference point, not a body, and is
-  excluded from every selectable catalog and from add-by-ID.
+  excluded from every selectable catalog and from search & add.
 
 ## 6. Verification
 
