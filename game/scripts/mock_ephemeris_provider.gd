@@ -153,6 +153,11 @@ func layer_of(id: int) -> String:
 		return LAYER_MOONS
 	if is_star(id):
 		return LAYER_PLANETS
+	if not has(id) and id < 0:
+		# Horizons convention: negative ids are spacecraft (the mock catalog
+		# has no other negative bodies) — keeps the layer verdict consistent
+		# with the backend provider's for catalog-EXTERNAL ids.
+		return LAYER_SPACECRAFT
 	if not has_orbit_line(id):
 		return LAYER_SPACECRAFT
 	return LAYER_PLANETS

@@ -11,17 +11,20 @@ class_name UiObjectPanel
 ##                      its bodies, labels AND orbit lines (scene
 ##                      set_layer_visible) AND filters the scene object list
 ##                      (M11: the checkboxes filter the roster view too).
-##   - scene list       M11 replaces the old catalog browser: an ItemList of
-##                      the scene's OWN roster (scene.body_ids + body_info —
-##                      name, layer, ephemeris data state). Click = camera
-##                      focus (the old browser's behaviour), GATED on the
-##                      body's data state — a hidden (pending/stale/failed)
-##                      body never focuses, its item carries a ⚠ prefix
-##                      instead. Select + "Remove from scene" drops the body
-##                      (scene.remove_body); bodies not in the scene are
-##                      reachable again via search & add. The list rebuilds
-##                      on the scene's body_added/body_removed signals and
-##                      updates items in place on body_data_state_changed.
+##   - scene list       the scene's OWN roster as ROWS (one HBoxContainer
+##                      per body, rebuilt from scene.body_ids + body_info):
+##                      a flat name Button — click = camera focus, GATED on
+##                      the data state (a pending/stale/failed body never
+##                      focuses; its row carries a ⏳ loading or ⚠ warning
+##                      prefix instead) — plus a small 🗑 Button on the right
+##                      that removes THAT body (scene.remove_body; the per-
+##                      row button carries the id, so no selection step and
+##                      no index-vs-id mixup). Hovering a non-valid row shows
+##                      a tooltip with the reason + the data interval. The
+##                      rows rebuild on body_added/body_removed and the layer
+##                      checkboxes, and update in place on
+##                      body_data_state_changed. Bodies not in the scene are
+##                      reachable again via search & add.
 ##   - search & add     search LineEdit + results ItemList (D84 — replaces
 ##                      the old add-by-ID row's by-id lookup): while typing,
 ##                      the scene provider's catalog is filtered live (name/id
@@ -78,11 +81,19 @@ var _root: VBoxContainer
 var _planets_check: CheckBox
 var _moons_check: CheckBox
 var _spacecraft_check: CheckBox
-## M11: the scene object list replaces the catalog browser — the scene's own
-## roster (name / layer / data state per item; ⚠ prefix on anything hidden).
-var _scene_list: ItemList
+## The scene's own roster as ROWS: one HBoxContainer per body — a flat name
+## Button (click = camera focus, gated on the data state) + a small 🗑 Button
+## on the right (removes THAT body). Replaces the old ItemList + the single
+## "Remove from scene" button: the per-row button carries the body's real id,
+## which also fixes the old remove bug (it read the ItemList selection INDEX
+## as an id and reported "ID 0 / ID 1 is not in the scene"). `_rows` maps
+## id -> {"name": Button, "remove": Button} for the in-place data-state
+## updates. Non-valid rows carry a ⏳ (loading) or ⚠ (out-of-range/failed)
+## prefix plus a hover tooltip naming the reason and the data interval.
+var _scene_rows_scroll: ScrollContainer # fixed-height scroll window (the old ItemList's 150px role)
+var _scene_rows: VBoxContainer
+var _rows := {}
 var _scene_info: Label
-var _remove_button: Button
 var _add_search: LineEdit # D84: live search replaces the by-id LineEdit
 var _add_results: ItemList # matches while typing; hidden while idle (no min-size cost)
 var _status_label: Label
@@ -195,23 +206,35 @@ func _build() -> void:
 	_spacecraft_check.toggled.connect(_on_spacecraft_toggled)
 	toggles.add_child(_spacecraft_check)
 
-	# --- scene object list (M11) ---------------------------------------------
-	# Replaces the old catalog browser: the scene's OWN roster (every added
-	# or default-set body), not the provider's catalog. Click = camera focus
-	# (gated on the data state — hidden bodies never focus, ⚠ prefix instead);
-	# select + Remove drops the body from the scene. The layer checkboxes
-	# filter this list too (they hid 3D bodies only before).
-	_scene_list = ItemList.new()
-	_scene_list.name = "SceneList"
-	_scene_list.custom_minimum_size = Vector2(240.0, 150.0)
-	# Selection stays SINGLE (the default — 4.8 docs: select_mode = 0):
-	# one body selected at a time, what the Remove button acts on.
-	_scene_list.item_selected.connect(_on_scene_item_selected)
-	_root.add_child(_scene_list)
+	# --- scene object list (rows) ---------------------------------------------
+	# The scene's OWN roster (every added or default-set body), not the
+	# provider's catalog: one ROW per body — a flat name Button (click = camera
+	# focus, gated on the data state) + a small 🗑 Button on the right (removes
+	# THAT body). The old ItemList + single "Remove from scene" button is gone:
+	# the per-row button carries the body's id, so removal needs no selection
+	# and the old index-as-id bug ("ID 0 / ID 1 is not in the scene") cannot
+	# recur. The layer checkboxes filter the rows too (they hid 3D bodies only
+	# before). Non-valid rows carry a ⏳/⚠ prefix + a hover tooltip.
+	# The rows live inside a ScrollContainer with a FIXED minimum height — the
+	# old ItemList's 150px role. A bare VBoxContainer's minimum size GROWS with
+	# its content, and 12 rows (~490px) lift the bottom-anchored panel's top
+	# edge into the top-right display panel (probe-measured: ObjectUI top at
+	# y=50 vs the display band y=16..166 — panel_layout_probe.gd). The scroll
+	# window keeps the panel inside PANEL_MIN_HEIGHT and scrolls the roster
+	# instead — the same UX the ItemList gave, and the D78 re-pin's snap-back
+	# branch keeps firing (content fits PANEL_MIN_HEIGHT again).
+	_scene_rows_scroll = ScrollContainer.new()
+	_scene_rows_scroll.name = "SceneRowsScroll"
+	_scene_rows_scroll.custom_minimum_size = Vector2(240.0, 180.0)
+	_scene_rows_scroll.horizontal_scroll_mode = ScrollContainer.SCROLL_MODE_DISABLED
+	_root.add_child(_scene_rows_scroll)
+	_scene_rows = VBoxContainer.new()
+	_scene_rows.name = "SceneRows"
+	_scene_rows_scroll.add_child(_scene_rows)
 
 	_scene_info = Label.new()
 	_scene_info.name = "SceneInfo"
-	_scene_info.text = "Click an entry to focus the camera on it."
+	_scene_info.text = "Click a row to focus the camera on it; 🗑 removes it."
 	# Same overflow guard as StatusLabel: this label's text is ~300px wide,
 	# which (as a bare Label with no width bound) stretched the whole
 	# bottom-right column past the viewport edge. Autowrap + a 280px maximum
@@ -220,15 +243,6 @@ func _build() -> void:
 	_scene_info.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
 	_scene_info.custom_maximum_size = Vector2(280.0, -1.0)
 	_root.add_child(_scene_info)
-
-	_remove_button = Button.new()
-	_remove_button.name = "RemoveButton"
-	_remove_button.text = "Remove from scene"
-	# No selection-changed signal exists on ItemList, so the button stays
-	# always-on and the press handler reports "select first" when nothing is
-	# selected (is_anything_selected / get_selected_items — 4.8 docs).
-	_remove_button.pressed.connect(_on_remove_pressed)
-	_root.add_child(_remove_button)
 
 	# --- search & add ---------------------------------------------------------
 	# D84: the old "add by ID" row (Horizons-ID LineEdit + Add button, lookup
@@ -303,30 +317,100 @@ func _on_spacecraft_toggled(on: bool) -> void:
 	scene.set_layer_visible("spacecraft", on)
 	_refresh_scene_list()
 
-# --- scene object list (M11) --------------------------------------------------------
+# --- scene object list (rows) ------------------------------------------------------
 
-## Rebuild the roster view from the scene's OWN list (body_ids + body_info —
-## name / layer / data state), filtered by the layer checkboxes (M11: the
-## toggles filter this list too, not just the 3D bodies). ⚠ prefixes every
-## item whose ephemeris data does not cover the current instant (backend
-## mode only: pending/stale/failed — mock mode answers everything, so every
-## item is plain). Selection is dropped by the rebuild; the Remove button
-## re-reads it on press.
+## Rebuild the roster view from the scene's OWN list (body_ids + body_info),
+## filtered by the layer checkboxes (the toggles filter the rows too, not just
+## the 3D bodies). Each row: a flat name Button (⏳ prefix while the window is
+## still loading, ⚠ when the data does not cover the current instant — backend
+## mode only; mock mode answers everything, so every row is plain) + a 🗑
+## remove Button carrying the body's id. Rows rebuild from scratch — there is
+## no selection to preserve (each Button knows its id).
 func _refresh_scene_list() -> void:
-	_scene_list.clear()
+	for child in _scene_rows.get_children():
+		_scene_rows.remove_child(child)
+		child.queue_free()
+	_rows.clear()
 	for id in scene.body_ids():
 		var info: Dictionary = scene.body_info(id)
 		if not _layer_checked(String(info["layer"])):
 			continue
-		var name: String = String(info["name"])
-		var state: String = String(info["data_state"])
-		if state != "valid":
-			name = "⚠ " + name # hidden: no usable trajectory data yet
-		_scene_list.add_item(name)
-		# Metadata rides along: the selection handlers need the id.
-		_scene_list.set_item_metadata(_scene_list.item_count - 1, id)
+		_add_scene_row(id, info)
 
-## Whether a layer's checkbox is ON (the list filter + the 3D visibility
+## Build one roster row: the name Button (click = focus, gated on the data
+## state) + the 🗑 Button (removes THIS body). `flat` keeps the name Button
+## reading like a list entry; the name expands to fill the row so the 🗑 sits
+## at the right edge. Both Buttons carry the body's id via bound handlers.
+func _add_scene_row(id: int, info: Dictionary) -> void:
+	var row := HBoxContainer.new()
+	row.name = "Row_%d" % id
+	var name_btn := Button.new()
+	name_btn.name = "Name"
+	name_btn.text = _state_prefix(String(info["data_state"])) + String(info["name"])
+	name_btn.flat = true
+	name_btn.alignment = HORIZONTAL_ALIGNMENT_LEFT
+	name_btn.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	name_btn.tooltip_text = _row_tooltip(info)
+	name_btn.pressed.connect(_on_row_focus.bind(id))
+	var remove_btn := Button.new()
+	remove_btn.name = "Remove"
+	remove_btn.text = "🗑"
+	remove_btn.tooltip_text = "Remove %s from the scene" % String(info["name"])
+	remove_btn.pressed.connect(_on_row_remove.bind(id))
+	row.add_child(name_btn)
+	row.add_child(remove_btn)
+	_scene_rows.add_child(row)
+	_rows[id] = {"name": name_btn, "remove": remove_btn}
+
+## The row's name prefix: ⏳ while the body is still LOADING (its window job
+## is in flight — a loading indicator, not a warning), ⚠ when the data does
+## not cover the current instant (stale/failed), "" when valid. Both glyphs
+## render in this build's font fallback chain (probe-verified; AGENTS.md §4 —
+## Font.has_char() under-reports coverage, the rasterized frame is truth).
+func _state_prefix(state: String) -> String:
+	if state == "pending":
+		return "⏳ "
+	if state == "stale" or state == "failed":
+		return "⚠ "
+	return ""
+
+## The hover tooltip for a row: the REASON the body is hidden + the interval
+## its data covers (user report: hovering an out-of-validity body should say
+## why and when data is available). "" for valid bodies (nothing to say).
+## Two intervals ride in body_info: fetch_lo/fetch_hi — the IN-FLIGHT request
+## (named by the pending tooltip) — and data_lo/data_hi — the LANDED coverage
+## (named by the stale/failed tooltips). -1 = none yet.
+func _row_tooltip(info: Dictionary) -> String:
+	var state: String = String(info["data_state"])
+	if state == "valid":
+		return ""
+	var lo: float
+	var hi: float
+	if state == "pending":
+		lo = float(info.get("fetch_lo", -1.0))
+		hi = float(info.get("fetch_hi", -1.0))
+	else:
+		lo = float(info.get("data_lo", -1.0))
+		hi = float(info.get("data_hi", -1.0))
+	var span: String = ""
+	if lo >= 0.0 and hi >= lo:
+		span = "%s – %s" % [scene.format_jd(lo), scene.format_jd(hi)]
+	match state:
+		"pending":
+			if span == "":
+				return "Still loading — no trajectory data yet; the body appears when the window lands."
+			return "Still loading — the window being fetched covers %s; the body appears when it lands." % span
+		"stale":
+			if span == "":
+				return "Outside the data's validity period — no cached window; a refetch is in flight."
+			return "Outside the data's validity period — available data covers %s, but the current time is past it; a refetch is in flight." % span
+		"failed":
+			if span == "":
+				return "Last fetch failed — no usable data yet; a retry follows when time or speed changes."
+			return "Last fetch failed — the last window covered %s; a retry follows when time or speed changes." % span
+	return ""
+
+## Whether a layer's checkbox is ON (the row filter + the 3D visibility
 ## verdict share this read; unknown layers stay visible — defensive).
 func _layer_checked(layer: String) -> bool:
 	match layer:
@@ -338,29 +422,30 @@ func _layer_checked(layer: String) -> bool:
 			return _spacecraft_check.button_pressed
 	return true
 
-func _on_scene_item_selected(index: int) -> void:
-	var id: int = int(_scene_list.get_item_metadata(index))
+## Name Button press: the M11/D95 focus gate — a hidden body has no
+## interpolated position, so focusing it would park the camera on zeros;
+## report instead (the row's prefix clears when the window lands).
+func _on_row_focus(id: int) -> void:
+	_focus_body(id)
+
+## The shared focus logic (name Button press; harnesses drive it directly
+## through call()).
+func _focus_body(id: int) -> void:
 	var info: Dictionary = scene.body_info(id)
-	var name: String = String(info["name"])
-	var state: String = String(info["data_state"])
+	var name: String = String(info.get("name", ""))
+	var state: String = String(info.get("data_state", ""))
 	if state != "valid":
-		# M11 validity gate: a hidden body has no interpolated position —
-		# focusing it would park the camera on zeros. Report instead; the ⚠
-		# clears when the window lands (body_data_state_changed).
 		_scene_info.text = "%s (id %d) has no usable trajectory data yet — it stays hidden until the window lands." % [name, id]
 		return
 	scene.focus_body(id)
 	_scene_info.text = "Focused %s (id %d)." % [name, id]
 
-func _on_remove_pressed() -> void:
-	var sel: PackedInt32Array = _scene_list.get_selected_items()
-	if sel.is_empty():
-		_scene_info.text = "Select an entry first — Remove drops it from the scene."
-		return
-	var id: int = int(sel[0])
+## 🗑 Button press: remove THAT body — the row carries the id, so there is
+## no selection step and no index-as-id mixup (the old single-button bug).
+func _on_row_remove(id: int) -> void:
 	var info: Dictionary = scene.body_info(id)
 	if scene.remove_body(id):
-		_scene_info.text = "Removed %s (id %d) from the scene — search for it to add it back." % [String(info["name"]), id]
+		_scene_info.text = "Removed %s (id %d) from the scene — search for it to add it back." % [String(info.get("name", "")), id]
 	else:
 		_scene_info.text = "ID %d is not in the scene." % id
 
@@ -378,20 +463,18 @@ func _on_body_removed(id: int) -> void:
 	_refresh_scene_list()
 
 ## The scene announces a body's data-state move (pending -> valid / stale /
-## failed). Update the item IN PLACE — ⚠ prefix on, off, or still on with
-## a fresh name (the MB-listing rename can land between rebuilds) — so a
-## selection survives the startup batch's settle storm (a rebuild would
-## drop it).
+## failed). Update the row IN PLACE — ⏳/⚠ prefix on, off, or still on with
+## a fresh name (the MB-listing rename can land between rebuilds) and a
+## fresh hover tooltip (the interval widens as windows land) — so the
+## startup batch's settle storm never churns the widget tree.
 func _on_body_data_state_changed(id: int, _state: String) -> void:
-	for i in _scene_list.item_count:
-		if int(_scene_list.get_item_metadata(i)) == id:
-			var info: Dictionary = scene.body_info(id)
-			var name: String = String(info["name"])
-			var state: String = String(info["data_state"])
-			if state != "valid":
-				name = "⚠ " + name
-			_scene_list.set_item_text(i, name)
-			return
+	var row: Dictionary = _rows.get(id, {})
+	var name_btn: Button = row.get("name", null)
+	if name_btn == null:
+		return # filtered out by a layer toggle — the rebuild will show it
+	var info: Dictionary = scene.body_info(id)
+	name_btn.text = _state_prefix(String(info["data_state"])) + String(info["name"])
+	name_btn.tooltip_text = _row_tooltip(info)
 
 ## The aggregated data-source voice (M11): the mock-fallback note or the
 ## startup batch's failure report. Per-body failures stay quiet — the ⚠
@@ -652,16 +735,23 @@ func _on_mission_finished(id: int, ok: bool, message: String, source: String) ->
 		return # background landing — no camera focus, no status churn
 	if ok:
 		# The window is cached in the backend session — state_at() now serves
-		# interpolated states (D58); land the camera on the new body. M9 (D76):
-		# a "disk" source means the serve came from a previous session's cache
-		# (offline-safe) — say so instead of implying a live fetch.
-		scene.focus_body(id)
+		# interpolated states (D58); land the camera on the new body. BUT
+		# only when the camera is not ALREADY following it: a refetch landing
+		# (e.g. the speed-change window refetch) must keep the user's zoom —
+		# the spring tracks the body continuously, so a re-focus would reset
+		# the distance to radius×focus-factor and throw the zoom away (user
+		# report). M9 (D76): a "disk" source means the serve came from a
+		# previous session's cache (offline-safe) — say so instead of
+		# implying a live fetch.
+		var following: bool = scene.is_following(id) # explicit type: scene is untyped (§4)
+		if not following:
+			scene.focus_body(id)
 		if source == "disk":
-			_status_label.text = "Window ready for ID %d — camera following (served from the offline disk cache)." % id
+			_status_label.text = "Window ready for ID %d — %s (served from the offline disk cache)." % [id, "camera still following at your current zoom" if following else "camera following"]
 		elif message != "":
-			_status_label.text = "Window ready for ID %d — camera following (%s)." % [id, message]
+			_status_label.text = "Window ready for ID %d — %s (%s)." % [id, "camera still following at your current zoom" if following else "camera following", message]
 		else:
-			_status_label.text = "Window ready for ID %d — camera following." % id
+			_status_label.text = "Window ready for ID %d — %s." % [id, "camera still following at your current zoom" if following else "camera following"]
 	else:
 		# M9 error surfacing: a failed refresh still leaves the body on screen
 		# when an earlier window is cached (map or disk) — report that instead

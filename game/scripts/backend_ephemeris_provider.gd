@@ -207,7 +207,12 @@ func orbit_line_points(id: int, n: int) -> PackedVector3Array:
 
 func layer_of(id: int) -> String:
 	if not has(id):
-		return LAYER_PLANETS
+		# Horizons ID convention (docs/horizons-api.md finding 2): negative
+		# ids are spacecraft / probes / stations. A catalog-EXTERNAL negative
+		# id (ISS = -125544, MMX = -239, ...) classifies as spacecraft, not the
+		# planets default — otherwise the "Spacecraft" layer toggle never
+		# filters it (user report).
+		return LAYER_SPACECRAFT if id < 0 else LAYER_PLANETS
 	var kind := String(_by_id[id]["kind"])
 	if kind == "moon":
 		return LAYER_MOONS

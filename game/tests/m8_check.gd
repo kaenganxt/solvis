@@ -17,9 +17,9 @@ extends SceneTree
 ##       injected through the M11 set_provider seam — the app path now
 ##       auto-selects the backend, and no gate may spawn the worker):
 ##       panel built with all layers on, NO implicit backend session at
-##       startup, layer toggles via scene API AND checkbox wiring, the M11
-##       scene object list (roster contents, layer-filtered, selection
-##       focus), search & add result population (D84/D86 — a miss query
+##       startup, layer toggles via scene API AND checkbox wiring, the D97
+##       scene object ROWS (roster contents, layer-filtered, per-row focus
+##       + 🗑 remove), search & add result population (D84/D86 — a miss query
 ##       opts in to the backend; local hits and bare IDs stay mock-first),
 ##       add_body_from_meta meta pipeline (nil radius -> clamp), the public
 ##       M8 API surface.
@@ -362,34 +362,36 @@ func _test_scene_panel() -> void:
 	moons.button_pressed = true
 	_check(sys.get_body_node(Mock.MOON).visible, "Moons checkbox ON restores the Moon layer")
 
-	# Scene object list (M11): the scene's OWN roster replaces the old
-	# catalog browser — 12 default-set bodies, metadata carries the id, and
-	# the layer checkboxes filter the list too (they hid 3D bodies only
-	# before). Mock mode: every body's data state is "valid" (the provider
-	# answers analytically) — no ⚠ prefixes (the M11 gating is pinned in
-	# m11_check against a scripted backend-mode session).
-	var scene_list: Variant = ui.get("_scene_list")
+	# Scene object rows (D97): the scene's OWN roster as ROWS — 12 default-set
+	# bodies, one HBoxContainer per body (name Button + 🗑 Button carrying the
+	# body's id), and the layer checkboxes filter the rows too (they hid 3D
+	# bodies only before). Mock mode: every body's data state is "valid" (the
+	# provider answers analytically) — no ⏳/⚠ prefixes (the gating is pinned
+	# in m11_check against a scripted backend-mode session).
+	var scene_rows: Variant = ui.get("_scene_rows")
+	var scene_row_map: Dictionary = ui.get("_rows")
 	var scene_info: Variant = ui.get("_scene_info")
-	_check(scene_list != null, "scene object list exists (replaces the catalog browser)")
-	_check(scene_list.item_count == 12, "scene list shows the full 12-body roster")
-	var earth_idx := -1
-	for i in range(0, scene_list.item_count):
-		if int(scene_list.get_item_metadata(i)) == Mock.EARTH:
-			earth_idx = i
-	_check(earth_idx >= 0, "Earth present in the scene list")
+	_check(scene_rows != null, "scene object rows exist (replace the old ItemList)")
+	_check(scene_rows.get_child_count() == 12, "scene rows show the full 12-body roster")
+	_check(scene_row_map.has(Mock.EARTH), "Earth present in the scene rows")
+	var earth_row: Dictionary = scene_row_map.get(Mock.EARTH, {})
+	var earth_remove_btn: Button = earth_row.get("remove", null)
+	_check(earth_remove_btn != null and String(earth_remove_btn.text) == "🗑"
+		and String(earth_remove_btn.tooltip_text).find("Earth") >= 0,
+		"every row carries a 🗑 remove button naming its body")
 	moons.button_pressed = false
-	_check(scene_list.item_count == 11, "moons OFF filters the Moon out of the roster view")
+	_check(scene_rows.get_child_count() == 11, "moons OFF filters the Moon out of the roster rows")
 	moons.button_pressed = true
-	_check(scene_list.item_count == 12, "moons ON restores the full roster view")
+	_check(scene_rows.get_child_count() == 12, "moons ON restores the full roster rows")
 
-	# Selection focuses the camera on the clicked body (the old browser's
-	# behaviour, now gated on the data state in backend mode). NOTE: in this
-	# build LineEdit.text_changed does NOT fire on programmatic text sets —
-	# the harness drives panel handlers directly through call()/emit(), the
-	# same idiom m7 uses for button handlers.
-	scene_list.item_selected.emit(earth_idx)
+	# The row's name Button focuses the camera on that body (gated on the
+	# data state in backend mode). NOTE: in this build LineEdit.text_changed
+	# does NOT fire on programmatic text sets — the harness drives panel
+	# handlers directly through call(), the same idiom m7 uses for button
+	# handlers.
+	ui.call("_on_row_focus", Mock.EARTH)
 	var rig = sys.get("_camera_rig")
-	_check(rig.follow_id == Mock.EARTH, "scene list selection focuses the camera on Earth")
+	_check(rig.follow_id == Mock.EARTH, "scene row focus focuses the camera on Earth")
 	_check(scene_info != null and scene_info.text.find("Earth") >= 0,
 		"scene info line names the focused body")
 

@@ -572,6 +572,16 @@ func _add_body(id: int, meta: Dictionary = {}) -> void:
 		"layer": layer,
 		"name": disp_name,
 		"data_state": "pending" if _using_backend else "valid",
+		# The data-coverage interval [data_lo, data_hi] (Julian days; -1 =
+		# none yet) — the object panel's hover tooltip names it (reason +
+		# interval, user report). Set from the landed window's samples at
+		# settle (the _process drain). The in-flight REQUEST's interval rides
+		# separately in fetch_lo/fetch_hi (the pending-state tooltip names
+		# it; see _submit_window_for).
+		"data_lo": -1.0,
+		"data_hi": -1.0,
+		"fetch_lo": -1.0,
+		"fetch_hi": -1.0,
 		"failed_cell": -1.0e18, # retry-gating bookkeeping (see _revalidate_body)
 		"failed_tier": -1,
 		"failed_ms": 0,
@@ -717,6 +727,13 @@ func _layer_for(id: int, meta: Dictionary) -> String:
 	# (Voyager 1: spacecraft, not the backend's planets-layer default).
 	if not _provider.has(id) and EXTERNAL_LAYERS.has(id):
 		return EXTERNAL_LAYERS[id]
+	# Horizons ID convention (docs/horizons-api.md finding 2): NEGATIVE ids
+	# are spacecraft / probes / stations. Catalog-EXTERNAL spacecraft the
+	# backend catalog cannot classify (ISS = -125544, MMX = -239, ...) must
+	# land in the spacecraft layer, not the planets default — otherwise the
+	# "Spacecraft" layer toggle never filters them (user report).
+	if id < 0:
+		return "spacecraft"
 	return _provider.layer_of(id)
 
 ## Build a camera-relative orbit line for `id` as a closed LINE_STRIP.
@@ -1034,6 +1051,14 @@ func body_info(id: int) -> Dictionary:
 		"name": String(rec["name"]),
 		"layer": String(rec["layer"]),
 		"data_state": String(rec["data_state"]),
+		# The LANDED coverage interval for the panel's hover tooltip (-1 =
+		# none yet) and the in-flight REQUEST's interval (-1 = none in
+		# flight): the pending tooltip names the request, the stale/failed
+		# tooltips name the landed coverage.
+		"data_lo": float(rec["data_lo"]),
+		"data_hi": float(rec["data_hi"]),
+		"fetch_lo": float(rec["fetch_lo"]),
+		"fetch_hi": float(rec["fetch_hi"]),
 	}
 
 ## M11: real-data mode — true when the scene runs on a backend session
@@ -1048,6 +1073,22 @@ func is_backend_mode() -> bool:
 ## startup-failure report; "" when there is nothing to say.
 func data_note() -> String:
 	return _data_note
+
+## Format a Julian Date for a human-readable interval (the object panel's
+## hover tooltip names the data window's start/stop). Delegates to the time
+## controller's provider passthrough (D57 — the controller owns the calendar
+## conversions), so the panel never needs its own time-model reference.
+func format_jd(jd: float) -> String:
+	if _time_controller == null:
+		return "JD %.3f" % jd # no controller yet (pre-_ready) — raw fallback
+	return _time_controller.format_datetime(jd)
+
+## Whether the camera rig is currently FOLLOWING body `id` — the object
+## panel's landing gate uses this to keep the user's zoom distance when a
+## refetch lands for a body the camera already tracks (user report: a
+## speed-change refetch reset the follow distance).
+func is_following(id: int) -> bool:
+	return int(_camera_rig.follow_id) == id
 
 ## Layer of a rendered body ("planets" | "moons" | "spacecraft"), or "" when
 ## the id is not rendered.
@@ -1366,6 +1407,13 @@ func _submit_window_for(id: int, rec: Dictionary) -> int:
 		state = "stale" if not WindowPolicyScript.covers(float(w["start_jd"]), float(w["stop_jd"]), _jd) else "valid"
 	var n: int = _backend_provider.request_window([id], float(cell["t0"]), float(cell["t1"]), String(cell["step"]))
 	if n > 0:
+		# The requested cell IS the interval being fetched — record it so the
+		# panel's hover tooltip can name it while the body is pending (the
+		# body's data-coverage interval, user report). The LANDED coverage
+		# rides separately in data_lo/data_hi (set at settle) — the two
+		# never share a slot, so every tooltip branch tells the truth.
+		rec["fetch_lo"] = float(cell["t0"])
+		rec["fetch_hi"] = float(cell["t1"])
 		_pending_fetches.append(id)
 		_set_data_state(id, rec, state)
 		fetch_progress.emit(_pending_fetches.size())
@@ -1619,6 +1667,11 @@ func _process(_delta: float) -> void:
 				var state := "stale"
 				if bool(w["found"]) and WindowPolicyScript.covers(float(w["start_jd"]), float(w["stop_jd"]), _jd):
 					state = "valid"
+				if bool(w["found"]):
+					# The landed window's sampled range is the body's data
+					# coverage now — the panel's hover tooltip names it.
+					rec["data_lo"] = float(w["start_jd"])
+					rec["data_hi"] = float(w["stop_jd"])
 				_set_data_state(id, rec, state)
 			else:
 				# Failure bookkeeping: the retry gate compares the CURRENT

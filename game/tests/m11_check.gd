@@ -1,8 +1,9 @@
 extends SceneTree
 ## M11 headless verification harness (CHANGELOG.md, M11, "Real-data-first"):
 ## the backend as the default ephemeris source, automatic speed-tiered
-## window fetching on grid-aligned cache cells, the scene object list with
-## removal, and validity gating (hidden + ⚠ outside the data's coverage).
+## window fetching on grid-aligned cache cells, the scene object roster
+## (rows: per-body focus + 🗑 remove) and validity gating (hidden + ⏳
+## loading / ⚠ out-of-range).
 ##
 ## Three groups:
 ##
@@ -19,7 +20,7 @@ extends SceneTree
 ##       this one pins the fake-driven contract instead):
 ##       - the startup batch: window jobs grouped per STEP_SIZE class with
 ##         byte-identical grid-cell bounds (the cache-key determinism), the
-##         MB-listing warm-up, all 12 default bodies pending -> hidden + ⚠;
+##         MB-listing warm-up, all 12 default bodies pending -> hidden + ⏳;
 ##       - a landed window makes the body valid + visible, QUIETLY (no camera
 ##         focus, no status churn — decision 4); the MB settle renames the
 ##         catalog-external placeholder ("ID -31" -> Voyager 1);
@@ -103,15 +104,15 @@ func _last_single(fake, id: int) -> Array:
 			out = r
 	return out
 
-## The panel's scene-list item index carrying `id` (-1 when absent).
-func _scene_item_index(ui, id: int) -> int:
-	var list: Variant = ui.get("_scene_list")
-	if list == null:
-		return -1
-	for i in list.item_count:
-		if int(list.get_item_metadata(i)) == id:
-			return i
-	return -1
+## The panel's roster row carrying `id` ({} when absent or filtered out by a
+## layer toggle). D97: the scene list is ROWS, not an ItemList — each row is
+## {"name": Button, "remove": Button}; the name Button's text carries the
+## ⏳/⚠ prefix and the hover tooltip.
+func _scene_row(ui, id: int) -> Dictionary:
+	var rows: Dictionary = ui.get("_rows")
+	if rows == null:
+		return {}
+	return rows.get(id, {})
 
 ## Wait (bounded) until the scene's in-flight window count hits `target`.
 func _wait_pending(sys, target: int) -> bool:
@@ -379,7 +380,7 @@ func _test_backend_mode() -> void:
 		"startup warms the MB listing (the Voyager-name source, D85/D87)")
 	_check(int(sys.pending_fetch_count()) == 12, "all 12 default bodies have an in-flight window job")
 
-	# --- validity gating: pending -> hidden + ⚠ --------------------------------
+	# --- validity gating: pending -> hidden + ⏳ (loading) ---------------------
 	var all_pending := true
 	var all_hidden := true
 	for id in Mock.ORDER:
@@ -391,13 +392,18 @@ func _test_backend_mode() -> void:
 			all_hidden = false
 	_check(all_pending, "every default body starts pending (no window yet)")
 	_check(all_hidden, "pending bodies are HIDDEN (backend mode: no position without data)")
-	var scene_list: Variant = ui.get("_scene_list")
-	var all_warn := true
-	for i in scene_list.item_count:
-		if not String(scene_list.get_item_text(i)).begins_with("⚠ "):
-			all_warn = false
-	_check(scene_list.item_count == 12 and all_warn,
-		"scene list: 12 roster items, every one ⚠-prefixed while pending")
+	var scene_rows: Variant = ui.get("_scene_rows")
+	var all_loading := true
+	for row in scene_rows.get_children():
+		var name_btn: Button = row.get_child(0) # D97: Name Button first, 🗑 second
+		if not String(name_btn.text).begins_with("⏳ "):
+			all_loading = false
+	_check(scene_rows.get_child_count() == 12 and all_loading,
+		"scene rows: 12 roster rows, every one ⏳-prefixed (LOADING, not ⚠) while pending")
+	var earth_row0: Dictionary = _scene_row(ui, Mock.EARTH)
+	var earth_name0: Button = earth_row0.get("name", null)
+	_check(earth_name0 != null and String(earth_name0.tooltip_text).find("Still loading") >= 0,
+		"pending row's hover tooltip names the loading reason (D97)")
 	var bar: Variant = ui.get("_progress_bar")
 	_check(bar != null and bar.visible, "progress bar visible while the startup batch flies")
 
@@ -406,6 +412,18 @@ func _test_backend_mode() -> void:
 		"catalog-external Voyager 1 lands in the spacecraft layer (EXTERNAL_LAYERS side table)")
 	_check(sys.body_info(Mock.VOYAGER1)["name"] == "ID -31",
 		"Voyager 1 carries the provider's placeholder until the MB listing lands")
+
+	# --- ISS: the user's example — a catalog-EXTERNAL NEGATIVE id is a
+	# spacecraft via the Horizons ID convention (docs/horizons-api.md finding
+	# 2; D98), not the planets default — otherwise the Spacecraft layer toggle
+	# never filters it. The scene's _layer_for short-circuits negative ids
+	# BEFORE any provider answer (provider-independent), and the mock provider
+	# carries the same rule for its own layer_of(). -------------------------
+	_check(sys.call("_layer_for", -125544, {}) == "spacecraft",
+		"catalog-EXTERNAL ISS (-125544) lands in the spacecraft layer (negative-id convention)")
+	var mock_prov = MockProviderScript.new()
+	_check(mock_prov.layer_of(-125544) == "spacecraft",
+		"the mock provider agrees: a negative unknown id is spacecraft")
 
 	# --- a landed window: valid + visible, QUIETLY (decision 4) -----------------
 	_seed_window(fake, Mock.EARTH, float(cell_planet["t0"]), float(cell_planet["t1"]), 15)
@@ -416,9 +434,13 @@ func _test_backend_mode() -> void:
 	_check(String(sys.body_info(Mock.EARTH)["data_state"]) == "valid", "landed window: Earth is valid")
 	var earth_node = sys.get_body_node(Mock.EARTH)
 	_check(earth_node != null and earth_node.visible, "valid body renders")
-	var earth_idx := _scene_item_index(ui, Mock.EARTH)
-	_check(earth_idx >= 0 and not String(scene_list.get_item_text(earth_idx)).begins_with("⚠ "),
-		"the scene list's ⚠ clears on landing (in-place update)")
+	var earth_row := _scene_row(ui, Mock.EARTH)
+	var earth_name_btn: Button = earth_row.get("name", null)
+	_check(earth_name_btn != null
+		and not String(earth_name_btn.text).begins_with("⏳ ")
+		and not String(earth_name_btn.text).begins_with("⚠ ")
+		and String(earth_name_btn.tooltip_text) == "",
+		"Earth's row clears its ⏳ prefix and tooltip on landing (in-place update)")
 	_check(rig.follow_id == -1, "a BACKGROUND landing does NOT move the camera (decision 4)")
 	var status_after := String(status.text)
 	_check(status_after.find("Window ready") < 0, "a background landing writes no landing status")
@@ -472,6 +494,10 @@ func _test_backend_mode() -> void:
 	_check(probe_landed, "the user-added body's window settles")
 	_check(rig.follow_id == probe_id, "a USER-added landing DOES focus the camera (decision 4's gate)")
 	_check(String(status.text).find("camera following") >= 0, "the landing reports the camera handoff")
+	# Zoom preservation (D99): the user then adjusts the follow distance — a
+	# LATER refetch landing for the SAME followed body must keep it (the
+	# speed-change refetch used to reset it to radius×focus-factor).
+	rig.set_follow_distance(500.0)
 	var probe_node = sys.get_body_node(probe_id)
 	_check(probe_node != null and probe_node.visible, "the user-added body renders once valid")
 
@@ -481,9 +507,11 @@ func _test_backend_mode() -> void:
 	_check(mars_drained, "the failed settle drains")
 	_check(String(sys.body_info(Mock.MARS)["data_state"]) == "failed", "failed fetch: the body is marked failed")
 	_check(sys.get_body_node(Mock.MARS).visible == false, "a failed body stays hidden")
-	var mars_idx := _scene_item_index(ui, Mock.MARS)
-	_check(mars_idx >= 0 and String(scene_list.get_item_text(mars_idx)).begins_with("⚠ "),
-		"the failed body carries the ⚠ in the scene list")
+	var mars_row := _scene_row(ui, Mock.MARS)
+	var mars_name_btn: Button = mars_row.get("name", null)
+	_check(mars_name_btn != null and String(mars_name_btn.text).begins_with("⚠ ")
+		and String(mars_name_btn.tooltip_text).find("failed") >= 0,
+		"the failed body's row carries the ⚠ and a failure-reason tooltip (D97)")
 	# Retry gate 1: the SAME cell + tier never resubmits (no loop) — a direct
 	# sweep right now must add nothing.
 	var before_sweep: int = fake.seen_requests.size()
@@ -536,8 +564,15 @@ func _test_backend_mode() -> void:
 	_check(refetched, "all three refetches settle")
 	_check(String(sys.body_info(Mock.EARTH)["data_state"]) == "valid"
 		and String(sys.body_info(Mock.MARS)["data_state"]) == "valid",
-		"landed refetches: Earth and Mars valid again (⚠ cleared)")
+		"landed refetches: Earth and Mars valid again (row prefix cleared)")
 	_check(sys.get_body_node(Mock.MARS).visible, "the retried body renders after landing")
+	# The probe's refetch landed ABOVE while the camera FOLLOWED it: the
+	# landing gate (D99) must NOT re-focus — the user's zoom survives. (The
+	# status line is NOT pinned here: a trailing background settle's "N in
+	# flight" progress line legitimately has the last word in a multi-settle
+	# drain round — M9's emission contract.)
+	_check(rig.follow_id == probe_id and float(rig.follow_distance) == 500.0,
+		"refetch landing for the FOLLOWED body keeps the user's zoom distance (D99)")
 
 	# --- the speed change: every valid body refines to the new tier -------------
 	# A 14 d-span window cannot serve tier 1 (60 d): the refinement submits
@@ -558,7 +593,7 @@ func _test_backend_mode() -> void:
 	_check(sys.remove_body(probe_id), "remove_body drops the user-added body")
 	_check(not sys.has_body(probe_id) and sys.body_info(probe_id).is_empty(), "the body is gone from the roster")
 	_check(rig.follow_id == -1, "removing the FOLLOWED body releases the camera follow")
-	_check(scene_list.item_count == 12, "the scene list rebuilt: 12 bodies left")
+	_check(scene_rows.get_child_count() == 12, "the scene rows rebuilt: 12 bodies left")
 	_check(not ui.get("_user_added").has(probe_id), "the user-added bookkeeping forgot the removed id")
 	# A late settle for the removed id is DROPPED by the drain (its tier-1
 	# refinement job was in flight when the body went away).
@@ -602,13 +637,14 @@ func _test_mock_mode() -> void:
 	_check(all_valid, "every mock body is valid (the mock answers every instant)")
 	_check(all_visible, "every mock body renders (the M5 visual baseline)")
 	var ui: Variant = sys.get("_object_ui")
-	var scene_list: Variant = ui.get("_scene_list")
-	_check(scene_list.item_count == 12, "the scene list shows the full roster")
-	var no_warn := true
-	for i in scene_list.item_count:
-		if String(scene_list.get_item_text(i)).begins_with("⚠ "):
-			no_warn = false
-	_check(no_warn, "no ⚠ anywhere in mock mode")
+	var scene_rows: Variant = ui.get("_scene_rows")
+	_check(scene_rows.get_child_count() == 12, "the scene rows show the full roster")
+	var no_mark := true
+	for row in scene_rows.get_children():
+		var name_btn: Button = row.get_child(0)
+		if String(name_btn.text).begins_with("⚠ ") or String(name_btn.text).begins_with("⏳ "):
+			no_mark = false
+	_check(no_mark, "no ⚠/⏳ anywhere in mock mode (every row plain)")
 
 # Count the recorded single-id requests for `id` (the storm-guard pin).
 func _count_single(fake, id: int) -> int:

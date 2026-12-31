@@ -158,6 +158,25 @@ here before writing GDScript against "what the docs say".
   `String.is_valid_int()` accepts negatives (`"-31"` → true) and a leading
   `+` (`"+31"` → true) — the D84 bare-id resolution leans on it.
 
+- **`Label.font_size` is THEME-only in this build** — direct assignment is
+  rejected for BOTH int and float ("Invalid assignment of property or key
+  'font_size'"), and `set_theme_font_size` does not exist on Label either;
+  `font_size` appears in `extension_api.json` only as a theme font size
+  (`class_Label_theme_font_size_font_size`). Use
+  `add_theme_font_size_override("font_size", n)` (found in the 2026-12-31
+  glyph probe, D97).
+- **`Font.has_char()` UNDER-reports glyph coverage** — the theme font reports
+  the in-use ⚠ (U+26A0) as "missing" while a rasterized frame draws it fine
+  (font fallback chain); ⏳ (U+23F3) and 🗑 (U+1F5D1) render the same way.
+  W3 applies: when picking UI glyphs, verify against an ACTUAL rendered frame
+  (xvfb + llvmpipe, `root.get_texture().get_image()`), not `has_char`.
+- **ScrollContainer's scroll modes are int enums** — `horizontal_scroll_mode` /
+  `vertical_scroll_mode` (`ScrollContainer.SCROLL_MODE_DISABLED` = 0); there
+  is no boolean `horizontal_scroll_enabled`. A ScrollContainer with a fixed
+  `custom_minimum_size` is also how a content-GROWING VBoxContainer gets a
+  fixed footprint (D97's roster rows window — a bare VBoxContainer's
+  `get_minimum_size()` grows with its children and lifts the panel).
+
 ### 3D & rendering deviations
 
 - Shaded materials receive **zero light contribution** under *every* `OmniLight3D`
