@@ -23,6 +23,7 @@ extends SceneTree
 
 const Mock := preload("res://scripts/mock_ephemeris.gd")
 const Sys := preload("res://scripts/solar_system.gd") # for KM_PER_UNIT / ORBIT_SAMPLES / MIN_RADIUS_UNITS
+const MockProviderScript := preload("res://scripts/mock_ephemeris_provider.gd")
 
 var _pass := 0
 var _fail := 0
@@ -165,6 +166,10 @@ func _test_scene() -> void:
 	if scene == null:
 		return
 	var sys = scene.instantiate()
+	# M11: inject the mock provider through the harness seam BEFORE the tree —
+	# the app path now auto-selects the backend when the GDExtension is
+	# registered, and no gate may spawn the Horizons worker or touch the network.
+	sys.set_provider(MockProviderScript.new())
 	root.add_child(sys)
 	await process_frame
 	if sys.get_body_node(Mock.SUN) == null:

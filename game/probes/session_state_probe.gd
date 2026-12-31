@@ -20,6 +20,11 @@ extends SceneTree
 
 func _init() -> void:
 	var sys = load("res://scenes/SolarSystem3D.tscn").instantiate()
+	# M11: inject the mock provider through the harness seam — the app path
+	# now auto-selects the backend at startup, which would destroy this
+	# probe's premise (a NO-session baseline). ensure_backend_provider()
+	# below stays the opt-in point, exactly as the D88 diagnosis drove it.
+	sys.set_provider(load("res://scripts/mock_ephemeris_provider.gd").new())
 	root.add_child(sys)
 	await process_frame
 	var ids: Array = sys.call("body_ids")

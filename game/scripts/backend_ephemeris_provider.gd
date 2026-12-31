@@ -12,12 +12,16 @@ extends RefCounted
 ## absent this script is never compiled (mock-first, D49). No `class_name`
 ## either (internal, reached via load; same convention as the M6 providers).
 ##
-## Side-effect policy (the one deliberate deviation from D57's auto-select):
-## unlike the STATIC time conversions, `SolvisBackend.new()` spawns the
-## Horizons worker and touches the disk cache — so this provider is NEVER
-## auto-selected. `SolarSystem3D` defaults to the mock provider; the backend
-## provider is created lazily on first user opt-in (the M8 search & add /
-## mission-window flow), which is the D49-compatible point of no return.
+## Side-effect policy (M11 override of D65's "never auto-selected"):
+## `SolvisBackend.new()` spawns the Horizons worker and touches the disk
+## cache, so the provider is NEVER preloaded and NEVER constructed from a
+## bare identifier. SolarSystem3D resolves the provider in _ready(): with
+## the GDExtension registered the backend session IS the scene provider
+## (real-data-first, M11 — this script, runtime-loaded behind the
+## ClassDB.class_exists guard per D57); without it the scene falls back to
+## the mock provider and reports the fallback in its status line. An
+## INJECTED provider (harness seam set_provider()) is never replaced — no
+## gate spawns the worker or touches the network.
 ##
 ## Data notes:
 ##   - `meta()` / `catalog()` are synchronous catalog lookups (no network,

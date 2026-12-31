@@ -1,7 +1,7 @@
 # Solvis — Architecture
 
-Reference for the **current** system (milestones M1–M10 all complete,
-2026-12-30). Design rationale and history: `docs/decisions.md` (D-numbers
+Reference for the **current** system (milestones M1–M11 all complete,
+2026-12-31). Design rationale and history: `docs/decisions.md` (D-numbers
 cited below) and `CHANGELOG.md`; the Horizons API traps this design is built
 on: `docs/horizons-api.md`; working rules and engine quirks: `AGENTS.md`.
 
@@ -54,9 +54,10 @@ solvis/
 │   ├── scripts/  solar_system.gd, mock_ephemeris.gd, time_controller.gd,
 │   │             mock_time_provider.gd, backend_time_provider.gd, ui_time_panel.gd,
 │   │             camera_rig.gd, ui_camera_panel.gd, mock_ephemeris_provider.gd,
-│   │             backend_ephemeris_provider.gd, ui_object_panel.gd, ui_display_panel.gd
+│   │             backend_ephemeris_provider.gd, ui_object_panel.gd, ui_display_panel.gd,
+│   │             window_policy.gd   (M11: pure speed-tier/grid cell policy)
 │   │                                                             (app code only — D59)
-│   ├── tests/    m5_check.gd, m6_check.gd, m7_check.gd, m8_check.gd, m9_check.gd, render_smoke.gd
+│   ├── tests/    m5_check.gd, m6_check.gd, m7_check.gd, m8_check.gd, m9_check.gd, m11_check.gd, render_smoke.gd
 │   │                                          (headless + rendering gates)
 │   ├── probes/   bg_probe.gd, light_probe.gd, anchor_probe.gd, panel_layout_probe.gd,
 │   │             sphere_probe.gd                (kept one-off diagnostics)
@@ -193,7 +194,11 @@ Rust owns these (AGENTS.md §5, constraint 6) — no GDScript ports exist.
   `{id, jd, found, x, y, z, vx, vy, vz}` (km, km·s⁻¹) or
   `{id, jd, found: false, message}` — served from the shared window map
   (disk fallback) via cubic-Lagrange interpolation (D35/D58 — **not** a fresh
-  `TLIST` spot-query).
+  `TLIST` spot-query). **Range-honest (D95)**: interpolation is gated on the
+  window's *sampled* range (`state_at_within`) — outside it the answer is
+  `found: false`, never an edge-clamped fabrication; the scene hides such
+  bodies (no mock fallback in backend mode), so the two `found` verdicts can
+  never disagree (the policy's `covers()` mirrors `contains` exactly).
 
 ### Failure handling
 
@@ -207,20 +212,40 @@ touches it off the main thread.
 
 ## 5. Godot-side design
 
-- **Ephemeris providers (D64/D65/D49)** — the scene talks **only** to an
-  injected provider (`_init(provider = null)`, mock default): zero
+- **Ephemeris providers (D64/D93, rescoped D49)** — the scene talks **only**
+  to an injected provider (`_init(provider = null)`): zero
   `Mock.*`/`SolvisBackend` references in scene code.
   `mock_ephemeris_provider.gd` (analytic Kepler orbits, J2000 elements —
-  deterministic, offline) and `backend_ephemeris_provider.gd` (opt-in)
-  implement the same interface: `catalog_ids`/`catalog_view`/`state_at(id,
+  deterministic, offline) and `backend_ephemeris_provider.gd` (the session,
+  implementing the full provider interface plus the session ops) share the
+  interface: `catalog_ids`/`catalog_view`/`state_at(id,
   jd)`/`window(id)` snapshots, orbit geometry, layer + metadata. Backend
   wire dicts are normalised **by the provider**, so scene indexing is
-  source-agnostic. The backend session is **never auto-selected, never
-  preloaded** (`SolvisBackend.new()` spawns the worker eagerly) — it is
-  materialised only on user opt-in: a search & add selection, or a search
-  query that misses the local catalog (D86; `scene.ensure_backend_provider()`,
-  idempotent), runtime-`load()`ed behind a `ClassDB.class_exists` guard
-  (D57/D65).
+  source-agnostic. **Real-data-first (D93)**: `_resolve_provider()` picks
+  injected provider first (the harness seam — `set_provider`), else the
+  backend when the extension is registered (runtime-`load()` behind the
+  `ClassDB.class_exists` guard — D57's load discipline verbatim; D65's
+  "never auto-selected" holds for the harness/offline path only), else mock
+  plus the status note *"Backend unavailable — showing simulated data"*. In
+  backend mode the session IS the scene provider, and the default body set
+  is scene-owned: `DEFAULT_BODY_IDS` = 12 bodies (planetary + Moon +
+  Voyager 1, the latter via `EXTERNAL_LAYERS` + the D85 MB-listing rename).
+- **Window policy (D94)** — `window_policy.gd` (pure statics): playback
+  speed picks a tier (14 d / 60 d / 365 d spans), a 2000-sample cap coarsens
+  one step-ladder rung, and cell bounds snap to a fixed grid
+  (`k = floor((jd + pad)/span)`, `PAD_FRACTION = 0.125`) — identical (jd,
+  speed, class) always yields identical bounds, so the worker's dedupe (D33)
+  and the disk cache bound Horizons requests. Triggers: startup batch
+  (grouped per step class), scrub jump ≥ span/32, speed change
+  (`time_controller.speed_changed`), a 250 ms revalidation tick, and
+  storm-guarded failure retries.
+- **Validity gating (D95)** — per-body `data_state` ∈ {pending, stale,
+  failed, valid}: in backend mode a non-valid body is **hidden** (no
+  position math, no fallback — a missing window shows a missing body) and
+  carries ⚠ in the object panel's scene list. Rust mirrors the verdict:
+  `state_at` answers `found: false` outside a cached window's sampled range
+  (no edge-clamped fabrication), and `window_policy.covers()` matches
+  `EphemerisWindow::contains` exactly.
 - **Precision (D47/D48)** — world positions computed in f64 kilometres;
   rendering via a **camera-relative anchor**: `UniverseRoot` tracks the
   camera, body local position = P_body − P_cam (f64 → f32), so float32
@@ -278,18 +303,18 @@ touches it off the main thread.
   never rotates them. Re-placed on every camera move **and every mouse look**:
   the rig's `camera_rotated` signal covers pure rotations, which `camera_moved`
   (position-gated, D55) never fires for.
-- **UI (D56/D67/D78/D83)** — four code-built `CanvasLayer` HUDs, one per
+- **UI (D56/D67/D78/D83/D96)** — four code-built `CanvasLayer` HUDs, one per
   screen corner, **anchored** (not positioned) so they track window resizes,
   with autowrapped status text that re-pins its bottom edge: **time**
   top-left (date readout, play/pause, speed presets, realtime toggle, date
   picker + Now, timeline slider), **camera** bottom-left (free-camera toggle,
-  log distance slider, target readout), **object** bottom-right (layer
-  toggles default-on, searchable catalog browser, search & add (live
-  name/id filter + Horizons-lookup fallback for bare IDs, D84; a miss
-  query opts in to the backend and warms the full Horizons MB listing
-  — disk-cached, alias-widened matching, D85/D86) with `meta()`
-  validation + OBJ_DATA auto-fetch, mission-window lazy fetch with
-  indeterminate progress bar — D66/D76/D77/D82), **display** top-right
+  log distance slider, target readout), **object** bottom-right (**scene
+  object list** — layer checkboxes filter the roster, click focuses,
+  Remove drops a body, ⚠ marks bodies whose data doesn't cover the current
+  instant; search & add unchanged — live name/id filter + Horizons-lookup
+  fallback for bare IDs, D84; a miss query opts in to the backend and warms
+  the full Horizons MB listing — disk-cached, alias-widened matching,
+  D85/D86; indeterminate progress bar — D77), **display** top-right
   (size factor 1×–200×, default 50× — D90; label/orbit toggles AND-composed
   with layer state — D83).
 - **Catalog scope (D70)** — 12 mock bodies / 11 backend catalog bodies: the
@@ -301,7 +326,7 @@ touches it off the main thread.
 ## 6. Verification
 
 The full gate set and run commands live in **`AGENTS.md` §6** (build →
-clippy → test → wasm → editor import → `m5`–`m9` headless harnesses → visual
+clippy → test → wasm → editor import → `m5`–`m11` headless harnesses → visual
 gate; one command: `./scripts/check.sh`). What this section adds is *why*
 the visual gate exists.
 
@@ -337,7 +362,7 @@ reframe — D48/D52). Full history: `CHANGELOG.md`.
 
 | Risk | Mitigation |
 |------|-----------|
-| API rate limits / outages | Aggressive caching, serialized requests + backoff, recorded fixtures, offline mode |
+| API rate limits / outages | Aggressive caching, serialized requests + backoff, recorded fixtures, offline mode; grid-aligned fetch cells (D94) make revisits byte-identical requests, so the disk cache serves them with zero network |
 | Horizons ID quirks (Moon=301 not 400; bare numbers ambiguous) | Catalog-driven IDs; always validate `Target body name` in responses |
 | `CENTER` syntax traps (`10`=Caussols site, need `@10`) | Encapsulated in one query-builder; covered by tests |
 | Time-window param drift (`END_TIME`→`STOP_TIME`) | Encapsulated in `horizons.rs`; documented (`docs/horizons-api.md` #6); covered by tests |

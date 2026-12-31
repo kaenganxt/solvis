@@ -1,6 +1,6 @@
 # Solvis — Project Plan
 
-> **Status: all milestones (M1–M10) complete** — 2026-12-28 → 2026-12-30.
+> **Status: all milestones (M1–M11) complete** — 2026-12-28 → 2026-12-31.
 > Working directory: `/data/code/Games/solvis`.
 >
 > This file now holds **future improvements only**. Everything else was
@@ -9,7 +9,7 @@
 > | Content | Lives in |
 > |---|---|
 > | Goal, repository layout, system architecture, GDExtension API, Godot-side design, verification, risks | `docs/architecture.md` |
-> | Decision record (D1–D89, stable numbers cited across the repo) | `docs/decisions.md` |
+> | Decision record (D1–D96, stable numbers cited across the repo) | `docs/decisions.md` |
 > | NASA JPL Horizons API reconnaissance findings (load-bearing traps + fixtures) | `docs/horizons-api.md` |
 > | Milestone history + full change log | `CHANGELOG.md` |
 > | Working rules (W1–W3), Godot 4.8 engine quirks, build & verification commands | `AGENTS.md` |
@@ -64,3 +64,27 @@ Open points carried over from the old §11 "Open items / future work"
       today (small dir, fast readdir) but it is on the per-frame hot path. Candidate
       fixes: a negative "no window for id" cache invalidated when a window lands, or
       a map-only `state_found` gate with the disk check confined to the value path.
+      **Partly mitigated by M11 (D95)**: backend mode skips position math for
+      non-valid bodies entirely, so the scan only rides the per-frame path for
+      bodies that already have coverage (served from the map) — the remaining
+      exposure is a *valid* body whose map entry was evicted.
+- [ ] **Moon orbit line is not geocentric in backend mode** — the scene's orbit
+      bake asks the provider for `is_geocentric`/`orbit_parent`, and the mock
+      reports the Moon as Earth-centred (D46), but the backend fetches every
+      window **heliocentric** (`request_window` hardcodes `CENTER=@10` — D32) and
+      `orbit_line_points` for a backend body samples heliocentric states: the
+      Moon's real-data orbit line is an open ~700k-unit epicycle, not the closed
+      geocentric ellipse the mock shows. Fix shape: translate the Moon's line by
+      Earth's position the same way the mock path does (`orbit_parent` + caller
+      translation), or fetch the Moon's window geocentrically (`CENTER=399`) —
+      the latter needs a `center` parameter on `request_window` (wire-shape
+      change, D30-adjacent). Not blocking: the Moon's *position* is correct
+      heliocentric; only the drawn orbit shape is wrong.
+- [ ] **Cold-cache startup costs ~13 Horizons requests** — M11's backend-first
+      startup (D93/D94) fires the startup batch (3 grouped window requests, one
+      per step class) + the MB-listing warm-up (D85) + (on search) OBJ_DATA
+      settles; on a warm disk cache everything is served offline (the grid-aligned
+      cells, D94, are the whole point), but the *first* run on a machine pays the
+      full cost (~13 requests, seconds of indeterminate progress bar). Options if
+      it ever feels heavy: a "prefetch tier 0 only" startup mode, or shipping the
+      current-epoch windows as a recorded fixture like `solvis-core/fixtures/`.

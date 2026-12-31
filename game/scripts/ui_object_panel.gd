@@ -1,6 +1,6 @@
 extends CanvasLayer
 class_name UiObjectPanel
-## M8 object-management HUD (docs/architecture.md §5 "UI"; milestone M8): a
+## M8/M11 object-management HUD (docs/architecture.md §5 "UI"): a
 ## CanvasLayer companion to ui_time_panel.gd / ui_camera_panel.gd (same
 ## pattern — the scene is injected as an untyped var BEFORE add_child; the
 ## harness reaches the widgets through the `_`-prefixed members). Sections:
@@ -9,10 +9,19 @@ class_name UiObjectPanel
 ##                      ON — the M5/M7 visual baseline; §7 "planets
 ##                      default-on; moons; spacecraft"). Hiding a layer hides
 ##                      its bodies, labels AND orbit lines (scene
-##                      set_layer_visible).
-##   - catalog browser  search LineEdit + ItemList built from the scene
-##                      provider's catalog_view(); clicking an item focuses
-##                      the camera on that body (scene.focus_body).
+##                      set_layer_visible) AND filters the scene object list
+##                      (M11: the checkboxes filter the roster view too).
+##   - scene list       M11 replaces the old catalog browser: an ItemList of
+##                      the scene's OWN roster (scene.body_ids + body_info —
+##                      name, layer, ephemeris data state). Click = camera
+##                      focus (the old browser's behaviour), GATED on the
+##                      body's data state — a hidden (pending/stale/failed)
+##                      body never focuses, its item carries a ⚠ prefix
+##                      instead. Select + "Remove from scene" drops the body
+##                      (scene.remove_body); bodies not in the scene are
+##                      reachable again via search & add. The list rebuilds
+##                      on the scene's body_added/body_removed signals and
+##                      updates items in place on body_data_state_changed.
 ##   - search & add     search LineEdit + results ItemList (D84 — replaces
 ##                      the old add-by-ID row's by-id lookup): while typing,
 ##                      the scene provider's catalog is filtered live (name/id
@@ -25,11 +34,11 @@ class_name UiObjectPanel
 ##                      through the backend session's meta(id) `found` flag —
 ##                      the §7 "backend-validated" check that catches the
 ##                      400-is-an-asteroid trap (and Moon-is-301, not 400).
-##                      The backend session is created LAZILY on SELECTION
-##                      (D49/D64: SolvisBackend.new() spawns the Horizons
-##                      worker, so the scene never constructs it implicitly —
-##                      typing never does). With the extension absent the
-##                      panel reports "backend unavailable" instead of
+##                      The backend session is created LAZILY on SELECTION in
+##                      mock mode (D49/D64: SolvisBackend.new() spawns the
+##                      Horizons worker); in M11 backend mode the session
+##                      already exists from startup. With the extension absent
+##                      the panel reports "backend unavailable" instead of
 ##                      crashing. M10: a catalog-EXTERNAL id (found:false)
 ##                      still kicks off an async OBJ_DATA physical-data fetch
 ##                      (scene tracks + polls, D30) and the body is
@@ -40,40 +49,23 @@ class_name UiObjectPanel
 ##                      radius lines) but the loaded listing knows the id,
 ##                      the body is added from the listing's name anyway —
 ##                      the mission window (VECTORS) is unaffected by
-##                      OBJ_DATA. The mission-window row resolves THIS
-##                      field's text (bare integer = id — negatives
-##                      included, every spacecraft id is one; else a unique
-##                      name/id match), so Fetch keeps working off the same
-##                      input.
-##                      D85/D86: a query that misses the local catalog and is
-##                      not a bare ID opts in to the backend right here —
-##                      ensure_backend_provider() (idempotent, user-action
-##                      only, never at startup; D65 holds) — and warms the
-##                      full Horizons MB listing (the authoritative id↔name
-##                      table, ~827 bodies): a synchronous disk-cache read
-##                      first (offline, instant — the listing is near-static),
-##                      else an async worker job whose settle arrives as
-##                      horizons_catalog_settled. The loaded listing
-##                      supersedes the local catalog as the search source
-##                      (and feeds _resolve_target). Local hits and bare IDs
-##                      stay mock-first — no session, no request.
-##   - mission window   start-JD + days LineEdits + step OptionButton
-##                      ("1d"/"1h"/"10m" — the backend StepPolicy ladder) +
-##                      Fetch button. Submits a non-blocking request_window
-##                      through the scene (which tracks + polls it every
-##                      frame, D30) and listens for `mission_finished`: on
-##                      success the camera focuses the new body, whose state
-##                      then interpolates from the cached window (Rust-side,
-##                      D58 — GDScript never interpolates). M9 (D76/D77):
-##                      an indeterminate ProgressBar follows `fetch_progress`
-##                      while jobs are in flight; the settle handler marks
-##                      offline disk-cache serves (`source == "disk"`) and
-##                      reports cached-window fallback when a fetch fails.
+##                      OBJ_DATA. Added bodies are REMOVABLE like the rest
+##                      of the roster (M11).
+##   - (removed)        M11 drops the mission-window row (start-JD + days +
+##                      step + Fetch): fetching is fully AUTOMATIC now —
+##                      the scene submits the default set's windows at
+##                      startup and refetches per speed tier / scrub, on
+##                      grid-aligned cache cells (window_policy.gd). The
+##                      indeterminate ProgressBar (D77) stays: it follows
+##                      fetch_progress through the whole automatic flow.
+##                      User-added bodies focus the camera when their window
+##                      lands (decision 4); background landings stay quiet
+##                      (the list's ⚠ clearing IS the feedback).
 ##
 ## Sync discipline (D56): the checkboxes are the source of truth (user click
 ## -> handler -> scene); nothing writes back into them, so no
-## set_pressed_no_signal() needed here. The catalog list AND the add-results
-## list are rebuilt on search changes (clear + re-add) — no feedback loops.
+## set_pressed_no_signal() needed here. The scene list AND the add-results
+## list are rebuilt on their triggers (clear + re-add) — no feedback loops.
 
 ## Set by the owner (SolarSystem3D) BEFORE add_child — _ready() builds against it.
 var scene # untyped: dynamic dispatch (SolarSystem3D instance)
@@ -86,18 +78,22 @@ var _root: VBoxContainer
 var _planets_check: CheckBox
 var _moons_check: CheckBox
 var _spacecraft_check: CheckBox
-var _search_edit: LineEdit
-var _catalog_list: ItemList
-var _catalog_info: Label
+## M11: the scene object list replaces the catalog browser — the scene's own
+## roster (name / layer / data state per item; ⚠ prefix on anything hidden).
+var _scene_list: ItemList
+var _scene_info: Label
+var _remove_button: Button
 var _add_search: LineEdit # D84: live search replaces the by-id LineEdit
 var _add_results: ItemList # matches while typing; hidden while idle (no min-size cost)
-var _start_edit: LineEdit
-var _days_edit: LineEdit
-var _step_button: OptionButton
-var _fetch_button: Button
 var _status_label: Label
 var _progress_bar: ProgressBar # M9 (D77): indeterminate while jobs are in flight
 var _mb_entries: Array = [] # D85: the loaded full Horizons listing — empty until the warm-up lands it (sync disk read or async settle); once set it SUPERSEDES the local catalog as the search & add source
+## M11: ids the USER added through the search & add flow this session — the
+## ONLY bodies whose window landings get camera focus + status churn
+## (decision 4: background refetches of the startup set stay quiet; the
+## list's ⚠ clearing is their feedback). External ids are recorded at
+## SUBMIT time (they materialise on the OBJ_DATA settle, not at select).
+var _user_added := {}
 
 func _ready() -> void:
 	if scene == null:
@@ -121,8 +117,11 @@ func _ready() -> void:
 	_root.offset_right = -16.0
 	_root.offset_top = -PANEL_MIN_HEIGHT
 	_root.offset_bottom = 0.0
-	_populate_catalog("")
-	_status_label.text = "Pick layers, browse the catalog, or search for a body to add."
+	_refresh_scene_list()
+	# M11: the opening status leads with the scene's data note — the mock
+	# fallback ("backend unavailable — showing simulated data") or nothing.
+	var note: String = scene.data_note()
+	_status_label.text = note if note != "" else "Pick layers, click a body to focus it, or search for one to add."
 	# Fetch outcomes arrive as scene signals (poll-driven, D30 — no worker
 	# signals exist: the backend's Gd<T> is !Send). M9: fetch_progress drives
 	# the indeterminate progress bar; mission_finished carries the window's
@@ -130,10 +129,16 @@ func _ready() -> void:
 	# M10: physical_data_settled carries OBJ_DATA outcomes (the search & add
 	# path for catalog-external ids). D85: horizons_catalog_settled carries
 	# the full-MB-listing outcome (the search-as-you-type warm-up).
+	# M11: the roster signals drive the scene list; data_status is the
+	# aggregate voice (background settles stay quiet otherwise).
 	scene.mission_finished.connect(_on_mission_finished)
 	scene.fetch_progress.connect(_on_fetch_progress)
 	scene.physical_data_settled.connect(_on_physical_data_settled)
 	scene.horizons_catalog_settled.connect(_on_horizons_catalog_settled)
+	scene.body_added.connect(_on_body_added)
+	scene.body_removed.connect(_on_body_removed)
+	scene.body_data_state_changed.connect(_on_body_data_state_changed)
+	scene.data_status.connect(_on_data_status)
 
 ## Keep the panel's BOTTOM edge pinned to the viewport bottom even when a long
 ## status message wraps to many lines. A bottom-anchored container grows
@@ -190,37 +195,48 @@ func _build() -> void:
 	_spacecraft_check.toggled.connect(_on_spacecraft_toggled)
 	toggles.add_child(_spacecraft_check)
 
-	# --- catalog browser -----------------------------------------------------
-	_search_edit = LineEdit.new()
-	_search_edit.name = "SearchEdit"
-	_search_edit.placeholder_text = "Filter catalog (name or id)…"
-	_search_edit.text_changed.connect(_on_search_changed)
-	_root.add_child(_search_edit)
+	# --- scene object list (M11) ---------------------------------------------
+	# Replaces the old catalog browser: the scene's OWN roster (every added
+	# or default-set body), not the provider's catalog. Click = camera focus
+	# (gated on the data state — hidden bodies never focus, ⚠ prefix instead);
+	# select + Remove drops the body from the scene. The layer checkboxes
+	# filter this list too (they hid 3D bodies only before).
+	_scene_list = ItemList.new()
+	_scene_list.name = "SceneList"
+	_scene_list.custom_minimum_size = Vector2(240.0, 150.0)
+	# Selection stays SINGLE (the default — 4.8 docs: select_mode = 0):
+	# one body selected at a time, what the Remove button acts on.
+	_scene_list.item_selected.connect(_on_scene_item_selected)
+	_root.add_child(_scene_list)
 
-	_catalog_list = ItemList.new()
-	_catalog_list.name = "CatalogList"
-	_catalog_list.custom_minimum_size = Vector2(240.0, 130.0)
-	_catalog_list.item_selected.connect(_on_catalog_selected)
-	_root.add_child(_catalog_list)
+	_scene_info = Label.new()
+	_scene_info.name = "SceneInfo"
+	_scene_info.text = "Click an entry to focus the camera on it."
+	# Same overflow guard as StatusLabel: this label's text is ~300px wide,
+	# which (as a bare Label with no width bound) stretched the whole
+	# bottom-right column past the viewport edge. Autowrap + a 280px maximum
+	# width keep it inside the ~285px panel (probe-verified: probes/
+	# panel_layout_probe.gd).
+	_scene_info.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+	_scene_info.custom_maximum_size = Vector2(280.0, -1.0)
+	_root.add_child(_scene_info)
 
-	_catalog_info = Label.new()
-	_catalog_info.name = "CatalogInfo"
-	_catalog_info.text = "Click an entry to focus the camera on it."
-	# Same overflow guard as StatusLabel: this label's text is ~307px wide, which
-	# (as a bare Label with no width bound) stretched the whole bottom-right
-	# column past the viewport edge. Autowrap + a 280px maximum width keep it
-	# inside the ~285px panel (probe-verified: probes/panel_layout_probe.gd).
-	_catalog_info.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
-	_catalog_info.custom_maximum_size = Vector2(280.0, -1.0)
-	_root.add_child(_catalog_info)
+	_remove_button = Button.new()
+	_remove_button.name = "RemoveButton"
+	_remove_button.text = "Remove from scene"
+	# No selection-changed signal exists on ItemList, so the button stays
+	# always-on and the press handler reports "select first" when nothing is
+	# selected (is_anything_selected / get_selected_items — 4.8 docs).
+	_remove_button.pressed.connect(_on_remove_pressed)
+	_root.add_child(_remove_button)
 
 	# --- search & add ---------------------------------------------------------
 	# D84: the old "add by ID" row (Horizons-ID LineEdit + Add button, lookup
 	# on press) is a live search now — results appear while typing (the
 	# catalog browser's filter pattern, D67) and selecting a result runs the
-	# add flow. The mission-window Fetch resolves this same field (bare
-	# integer = id; else a unique name/id match), so one input feeds both
-	# rows and no separate ID widget is needed.
+	# add flow. M11: the mission-window Fetch that shared this field is gone
+	# (fetching is automatic), but the field's resolution semantics are
+	# unchanged — bare integer = id, else a unique name/id match.
 	_add_search = LineEdit.new()
 	_add_search.name = "AddSearch"
 	# Short enough to fit the ~284px column un-clipped (the longer
@@ -244,45 +260,15 @@ func _build() -> void:
 	_add_results.item_selected.connect(_on_add_result_selected)
 	_root.add_child(_add_results)
 
-	# --- mission window ------------------------------------------------------
-	var window_row := HBoxContainer.new()
-	window_row.name = "WindowRow"
-	_root.add_child(window_row)
-
-	_start_edit = LineEdit.new()
-	_start_edit.name = "StartEdit"
-	_start_edit.placeholder_text = "Start JD (blank = now)"
-	window_row.add_child(_start_edit)
-
-	_days_edit = LineEdit.new()
-	_days_edit.name = "DaysEdit"
-	_days_edit.placeholder_text = "Days (blank = 7)"
-	window_row.add_child(_days_edit)
-
-	# Step presets: the backend StepPolicy ladder strings (D30). OptionButton
-	# `selected` starts at -1 — pin item 0 ("1d") so item_text() is always safe.
-	# (4.8 docs: the accessor is the `selected` PROPERTY — there is no
-	# get_selected_index() method; probe-recorded.)
-	_step_button = OptionButton.new()
-	_step_button.name = "StepButton"
-	_step_button.add_item("1d")
-	_step_button.add_item("1h")
-	_step_button.add_item("10m")
-	_step_button.selected = 0
-	window_row.add_child(_step_button)
-
-	_fetch_button = Button.new()
-	_fetch_button.name = "FetchButton"
-	_fetch_button.text = "Fetch"
-	_fetch_button.pressed.connect(_on_fetch_pressed)
-	window_row.add_child(_fetch_button)
-
+	# M11: the mission-window row (start-JD + days + step + Fetch) is REMOVED
+	# — fetching is fully automatic (the scene submits the startup batch and
+	# refetches per speed tier / scrub; window_policy.gd). The progress bar
+	# stays: fetch_progress drives it through the whole automatic flow.
 	# M9 progress indicator (D77): the worker reports settle/fail only — no
 	# partial progress crosses the thread boundary (D30) — so the bar is
 	# INDETERMINATE (an animated sweep; a determinate fill would be a lie).
 	# Hidden unless mission-window jobs are in flight; the scene's
-	# fetch_progress signal drives visibility. Sits directly under the
-	# mission-window row, above the status readout.
+	# fetch_progress signal drives visibility. Sits above the status readout.
 	_progress_bar = ProgressBar.new()
 	_progress_bar.name = "FetchProgress"
 	_progress_bar.indeterminate = true
@@ -307,49 +293,111 @@ func _build() -> void:
 
 func _on_planets_toggled(on: bool) -> void:
 	scene.set_layer_visible("planets", on) # untyped -> dynamic dispatch
+	_refresh_scene_list() # M11: the checkboxes filter the roster view too
 
 func _on_moons_toggled(on: bool) -> void:
 	scene.set_layer_visible("moons", on)
+	_refresh_scene_list()
 
 func _on_spacecraft_toggled(on: bool) -> void:
 	scene.set_layer_visible("spacecraft", on)
+	_refresh_scene_list()
 
-# --- catalog browser -------------------------------------------------------------
+# --- scene object list (M11) --------------------------------------------------------
 
-func _on_search_changed(text: String) -> void:
-	# Uses the SIGNAL ARGUMENT, not _search_edit.text: in this build
-	# text_changed does NOT fire on programmatic text sets (probe,
-	# 2026-12-29 — unlike Range.value_changed/Button.toggled, which DO
-	# fire; D56 quirk class). On user input the argument IS the widget
-	# text, so behaviour is identical; taking it as a parameter also lets
-	# harnesses drive this path directly via call().
-	_populate_catalog(text.strip_edges())
-
-func _populate_catalog(filter: String) -> void:
-	_catalog_list.clear()
-	var entries: Array = scene.catalog_entries()
-	var needle := filter.to_lower()
-	for e in entries:
-		var d: Dictionary = e
-		var name := String(d["name"])
-		var id := int(d["id"])
-		if needle != "" and not name.to_lower().contains(needle) and not str(id).contains(needle):
+## Rebuild the roster view from the scene's OWN list (body_ids + body_info —
+## name / layer / data state), filtered by the layer checkboxes (M11: the
+## toggles filter this list too, not just the 3D bodies). ⚠ prefixes every
+## item whose ephemeris data does not cover the current instant (backend
+## mode only: pending/stale/failed — mock mode answers everything, so every
+## item is plain). Selection is dropped by the rebuild; the Remove button
+## re-reads it on press.
+func _refresh_scene_list() -> void:
+	_scene_list.clear()
+	for id in scene.body_ids():
+		var info: Dictionary = scene.body_info(id)
+		if not _layer_checked(String(info["layer"])):
 			continue
-		_catalog_list.add_item("%s — %s" % [name, String(d["kind"])])
-		# Metadata rides along: the selection handler needs the id.
-		_catalog_list.set_item_metadata(_catalog_list.item_count - 1, id)
+		var name: String = String(info["name"])
+		var state: String = String(info["data_state"])
+		if state != "valid":
+			name = "⚠ " + name # hidden: no usable trajectory data yet
+		_scene_list.add_item(name)
+		# Metadata rides along: the selection handlers need the id.
+		_scene_list.set_item_metadata(_scene_list.item_count - 1, id)
 
-func _on_catalog_selected(index: int) -> void:
-	var id: int = int(_catalog_list.get_item_metadata(index))
+## Whether a layer's checkbox is ON (the list filter + the 3D visibility
+## verdict share this read; unknown layers stay visible — defensive).
+func _layer_checked(layer: String) -> bool:
+	match layer:
+		"planets":
+			return _planets_check.button_pressed
+		"moons":
+			return _moons_check.button_pressed
+		"spacecraft":
+			return _spacecraft_check.button_pressed
+	return true
+
+func _on_scene_item_selected(index: int) -> void:
+	var id: int = int(_scene_list.get_item_metadata(index))
+	var info: Dictionary = scene.body_info(id)
+	var name: String = String(info["name"])
+	var state: String = String(info["data_state"])
+	if state != "valid":
+		# M11 validity gate: a hidden body has no interpolated position —
+		# focusing it would park the camera on zeros. Report instead; the ⚠
+		# clears when the window lands (body_data_state_changed).
+		_scene_info.text = "%s (id %d) has no usable trajectory data yet — it stays hidden until the window lands." % [name, id]
+		return
 	scene.focus_body(id)
-	_catalog_info.text = "Focused %s (id %d)." % [_display_name(id), id]
+	_scene_info.text = "Focused %s (id %d)." % [name, id]
 
-func _display_name(id: int) -> String:
-	for e in scene.catalog_entries():
-		var d: Dictionary = e
-		if int(d["id"]) == id:
-			return String(d["name"])
-	return "ID %d" % id
+func _on_remove_pressed() -> void:
+	var sel: PackedInt32Array = _scene_list.get_selected_items()
+	if sel.is_empty():
+		_scene_info.text = "Select an entry first — Remove drops it from the scene."
+		return
+	var id: int = int(sel[0])
+	var info: Dictionary = scene.body_info(id)
+	if scene.remove_body(id):
+		_scene_info.text = "Removed %s (id %d) from the scene — search for it to add it back." % [String(info["name"]), id]
+	else:
+		_scene_info.text = "ID %d is not in the scene." % id
+
+# --- M11 roster signals -------------------------------------------------------------
+
+## The scene's roster changed: rebuild the list (the new/removed body
+## appears/disappears; ⚠ state comes from body_info). body_removed ALSO
+## drops the id from the user-added set — a re-added body starts quiet
+## again until the user interacts with it.
+func _on_body_added(_id: int) -> void:
+	_refresh_scene_list()
+
+func _on_body_removed(id: int) -> void:
+	_user_added.erase(id)
+	_refresh_scene_list()
+
+## The scene announces a body's data-state move (pending -> valid / stale /
+## failed). Update the item IN PLACE — ⚠ prefix on, off, or still on with
+## a fresh name (the MB-listing rename can land between rebuilds) — so a
+## selection survives the startup batch's settle storm (a rebuild would
+## drop it).
+func _on_body_data_state_changed(id: int, _state: String) -> void:
+	for i in _scene_list.item_count:
+		if int(_scene_list.get_item_metadata(i)) == id:
+			var info: Dictionary = scene.body_info(id)
+			var name: String = String(info["name"])
+			var state: String = String(info["data_state"])
+			if state != "valid":
+				name = "⚠ " + name
+			_scene_list.set_item_text(i, name)
+			return
+
+## The aggregated data-source voice (M11): the mock-fallback note or the
+## startup batch's failure report. Per-body failures stay quiet — the ⚠
+## IS their indicator (decision 4).
+func _on_data_status(message: String) -> void:
+	_status_label.text = message
 
 # --- search & add (D84) ----------------------------------------------------------
 
@@ -423,12 +471,14 @@ func _populate_add_results(query: String) -> void:
 
 ## D85/D86: warm the full Horizons MB listing — the authoritative id↔name
 ## table behind this search. D86: a query the local catalog cannot answer
-## opts in to the backend right here (ensure_backend_provider — idempotent,
-## this user action only, never at startup; D65 holds). First a synchronous
-## disk-cache read: the listing is near-static, so a previous session's
-## cache serves instantly and offline — the CURRENT query is then re-scored
-## against it. A cold cache submits the async worker job (the scene tracks +
-## polls it, D30); the settle handler re-populates when the listing lands.
+## opts in to the backend right here (ensure_backend_provider — idempotent;
+## in M11 backend mode the session already exists from startup, so this is
+## a no-op passthrough; in mock mode it stays the user-action-only opt-in).
+## First a synchronous disk-cache read: the listing is near-static, so a
+## previous session's cache serves instantly and offline — the CURRENT query
+## is then re-scored against it. A cold cache submits the async worker job
+## (the scene tracks + polls it, D30); the settle handler re-populates when
+## the listing lands.
 ## Guards, in order: the listing is ALREADY loaded (a miss against it is
 ## final — this also bounds the re-score: a query nothing matches re-enters
 ## the warm-up once, finds the listing set, and stops); no session
@@ -447,11 +497,12 @@ func _warm_full_catalog(query: String) -> bool:
 		# warm-cache re-score cycle for a query nothing matches (recursion)
 	var bp = scene.backend_provider()
 	if bp == null:
-		# D86: a query the local catalog cannot answer opts in to the
-		# backend right here — ensure() is idempotent and guarded (D57/D65:
-		# it only ever runs on this user action, never at startup), and
-		# answers null without the extension (the search then stays local,
-		# silently).
+		# D86 (mock mode): a query the local catalog cannot answer opts in to
+		# the backend right here — ensure() is idempotent and guarded (D57:
+		# runtime load behind the ClassDB guard; it only ever runs on this
+		# user action), and answers null without the extension (the search
+		# then stays local, silently). M11 backend mode: bp is the startup
+		# session — this branch never fires there.
 		bp = scene.ensure_backend_provider()
 	if bp == null or not bp.has_method("mb_catalog"):
 		return false # no session constructable, or one without the listing methods
@@ -479,6 +530,11 @@ func _on_horizons_catalog_settled(ok: bool, message: String, entries: Array) -> 
 	if ok and not entries.is_empty():
 		_mb_entries = entries
 		_status_label.text = "Full Horizons catalog loaded (%d bodies) — search now covers all of it." % entries.size()
+		# M11/D87: the settle's _apply_listing_names pass may have renamed
+		# catalog-external roster bodies ("ID -31" -> Voyager 1) just before
+		# this signal — rebuild the scene list so the items carry the fresh
+		# names (the ⚠ prefixes come along from body_info).
+		_refresh_scene_list()
 		if _add_search != null:
 			_populate_add_results(_add_search.text.strip_edges())
 	else:
@@ -490,10 +546,15 @@ func _on_add_result_selected(index: int) -> void:
 
 ## The add flow, carried over from the old by-id handler (D84): identical
 ## semantics — lazy backend session, meta() validation, and the OBJ_DATA
-## fallback for catalog-EXTERNAL ids (only the status wording changed).
+## fallback for catalog-EXTERNAL ids. M11: the "request a mission window"
+## step is gone from the wording — in backend mode the scene submits the
+## body's trajectory window AUTOMATICALLY (add_body_from_meta), and the id
+## joins _user_added here: the ONLY ids whose window landing gets camera
+## focus + status churn (decision 4).
 func _add_body(id: int) -> void:
-	# Lazy backend session (D49/D64): null when the extension is not
-	# registered — report, never crash.
+	# Lazy backend session (D49/D64 — mock mode): null when the extension is
+	# not registered — report, never crash. M11 backend mode: the session
+	# already exists from startup (ensure() is idempotent and returns it).
 	var bp = scene.ensure_backend_provider()
 	if bp == null:
 		_status_label.text = "Backend unavailable — adding a body needs the SolvisBackend extension (mock-first, D49)."
@@ -511,6 +572,9 @@ func _add_body(id: int) -> void:
 		# EMB, D70) or a session without the method keeps the plain message.
 		var n: int = scene.request_physical_data(id)
 		if n > 0:
+			# M11: recorded at SUBMIT time — the body materialises on the
+			# OBJ_DATA settle, and its window lands after (add path).
+			_user_added[id] = true
 			_status_label.text = "ID %d not found in the backend catalog — fetching its physical data (OBJ_DATA)…" % id
 		else:
 			_status_label.text = "ID %d not found in the backend catalog." % id
@@ -526,7 +590,11 @@ func _add_body(id: int) -> void:
 	if not scene.add_body_from_meta(id, meta):
 		_status_label.text = "ID %d (%s) is already rendered." % [id, String(m["name"])]
 		return
-	_status_label.text = "Added %s (id %d, %s) — request a mission window to animate it." % [String(m["name"]), id, String(m["kind"])]
+	_user_added[id] = true
+	if scene.is_backend_mode():
+		_status_label.text = "Added %s (id %d, %s) — trajectory window fetching in the background (it focuses the camera when it lands)." % [String(m["name"]), id, String(m["kind"])]
+	else:
+		_status_label.text = "Added %s (id %d, %s)." % [String(m["name"]), id, String(m["kind"])]
 
 ## Resolve free text to a body id (D84, D87): a bare integer is the Horizons
 ## id itself — NEGATIVES INCLUDED (every spacecraft id is negative, so the
@@ -562,60 +630,26 @@ func _resolve_target(text: String) -> Dictionary:
 		return {"id": found, "found": true, "hits": 1}
 	return {"id": -1, "found": false, "hits": hits}
 
-# --- mission window ----------------------------------------------------------------
-
-func _on_fetch_pressed() -> void:
-	# D84: the mission-window row resolves the SEARCH field (the by-id
-	# LineEdit is gone): bare integer = the Horizons id itself; otherwise a
-	# unique catalog name/id match. D87: the resolve result carries a `found`
-	# flag — the old -1-sentinel `id < 0` check conflated "unresolved" with
-	# every negative spacecraft id, so Fetch refused MMX (-239) and Voyager
-	# (-31) as "invalid". Unresolved text is reported by WHY now (empty /
-	# no-match vs. ambiguous).
-	var text := _add_search.text.strip_edges()
-	var r: Dictionary = _resolve_target(text)
-	var id: int = int(r["id"])
-	if not bool(r["found"]):
-		if int(r["hits"]) == 0:
-			_status_label.text = "Enter a valid Horizons ID or body name first."
-		else:
-			_status_label.text = "Body name '%s' matches %d entries — use the Horizons ID instead." % [text, int(r["hits"])]
-		return
-	if not scene.has_body(id):
-		_status_label.text = "Add ID %d before fetching its mission window." % id
-		return
-	# Explicit annotations: `:=` cannot infer through the untyped scene's
-	# Variant returns in this build (recorded quirk).
-	var t0: float = scene.sim_jd()
-	var start_text := _start_edit.text.strip_edges()
-	if start_text != "":
-		if not start_text.is_valid_float():
-			_status_label.text = "Start must be a Julian Date (number)."
-			return
-		t0 = float(start_text)
-	var days := 7.0
-	var days_text := _days_edit.text.strip_edges()
-	if days_text != "":
-		if not days_text.is_valid_float() or float(days_text) <= 0.0:
-			_status_label.text = "Days must be a positive number."
-			return
-		days = float(days_text)
-	var step: String = _step_button.get_item_text(_step_button.selected)
-	var n: int = scene.request_mission_window(id, t0, t0 + days, step)
-	if n == 0:
-		_status_label.text = "Fetch not submitted — the backend worker is not running."
-		return
-	_status_label.text = "Window requested for ID %d: JD %.1f + %.1f d @ %s — waiting for the worker…" % [id, t0, days, step]
+# --- fetch outcomes -------------------------------------------------------------------
 
 ## M9 (D77): the scene announces every change to the in-flight job count;
 ## the indeterminate bar shows while jobs are pending and hides when the
-## queue drains. The status line names the count while anything is flying.
+## queue drains. The status line names the count while anything is flying
+## (M11: the jobs are the AUTOMATIC startup batch / refetches now — the
+## count wording covers both).
 func _on_fetch_progress(pending: int) -> void:
 	_progress_bar.visible = pending > 0
 	if pending > 0:
 		_status_label.text = "%d mission-window fetch(es) in flight — waiting for the worker…" % pending
 
+## M11 (decision 4): only USER-added bodies churn the camera + the status
+## line on a window landing — the startup set's background refetches stay
+## QUIET (the scene list's ⚠ clearing IS their feedback; auto-focusing a
+## planet mid-playback would yank the camera). The scene dropped settles
+## for removed bodies before this signal, so an id here is always rendered.
 func _on_mission_finished(id: int, ok: bool, message: String, source: String) -> void:
+	if not _user_added.has(id):
+		return # background landing — no camera focus, no status churn
 	if ok:
 		# The window is cached in the backend session — state_at() now serves
 		# interpolated states (D58); land the camera on the new body. M9 (D76):
@@ -666,9 +700,14 @@ func _listing_name(id: int) -> String:
 ## ADDED from the listing's name anyway (radius nil -> the scene clamps to
 ## the minimum dot) — its mission window (VECTORS) is independent of
 ## OBJ_DATA, which is the whole point of adding a spacecraft.
+## M11: every settle here is user-flow (the scene submits NO objdata at
+## startup), so each ADD path records the id in _user_added — its window
+## landing then focuses the camera (decision 4). The wording drops the old
+## "request a mission window" step: in backend mode the window fetches
+## automatically.
 func _on_physical_data_settled(id: int, ok: bool, message: String, meta: Dictionary) -> void:
 	if not ok:
-		var listing_name := _listing_name(id)
+		var listing_name: String = _listing_name(id)
 		if listing_name != "" and not scene.has_body(id):
 			var color: Color = Color(0.5, 0.9, 0.5, 1.0) # external-body palette (D3)
 			var bp = scene.backend_provider()
@@ -680,7 +719,8 @@ func _on_physical_data_settled(id: int, ok: bool, message: String, meta: Diction
 				"color": {"r": color.r, "g": color.g, "b": color.b}, # D37 wire shape
 			}
 			if scene.add_body_from_meta(id, add_meta):
-				_status_label.text = "Added %s (id %d) from the Horizons listing — OBJ_DATA reported no physical data (mission-narrative envelope); request a mission window to animate it." % [listing_name, id]
+				_user_added[id] = true
+				_status_label.text = "Added %s (id %d) from the Horizons listing — OBJ_DATA reported no physical data (mission-narrative envelope); its trajectory window fetches automatically." % [listing_name, id]
 				return
 		_status_label.text = "Physical data fetch failed for ID %d: %s" % [id, message]
 		return
@@ -699,10 +739,16 @@ func _on_physical_data_settled(id: int, ok: bool, message: String, meta: Diction
 		"spin_period_hr": meta.get("spin_period_hr"),
 	}
 	if scene.update_body_from_meta(id, add_meta):
+		_user_added[id] = true # already rendered: the settle confirms the user flow
 		_status_label.text = "Physical data updated for ID %d (%s)." % [id, name]
+		# M11: the drain's rename pass (_set_body_name) may have changed the
+		# display name just before this signal — rebuild so the scene list's
+		# item carries it.
+		_refresh_scene_list()
 	elif scene.add_body_from_meta(id, add_meta):
+		_user_added[id] = true
 		var radius_km: Variant = meta.get("radius_km")
 		if radius_km != null:
-			_status_label.text = "Added %s (id %d) — radius %.0f km from OBJ_DATA; request a mission window to animate it." % [name, id, float(radius_km)]
+			_status_label.text = "Added %s (id %d) — radius %.0f km from OBJ_DATA; trajectory window fetching in the background." % [name, id, float(radius_km)]
 		else:
-			_status_label.text = "Added %s (id %d) from OBJ_DATA (no radius reported); request a mission window to animate it." % [name, id]
+			_status_label.text = "Added %s (id %d) from OBJ_DATA (no radius reported); trajectory window fetching in the background." % [name, id]

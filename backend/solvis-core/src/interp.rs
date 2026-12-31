@@ -13,8 +13,12 @@
 //! - Near the window edges (fewer than 4 samples on one side) we use the
 //!   nearest full 4-sample run; with only 2–3 samples we fall back to **linear**
 //!   interpolation; a single sample is returned verbatim.
-//! - Queries outside the sampled range are **clamped** to the edges (the
-//!   adapter layer detects drift and refetches).
+//! - Queries outside the sampled range are **clamped** to the edges at this
+//!   layer — but the adapter gates them instead (M11 range honesty:
+//!   `EphemerisWindow::state_at_within` answers `None`, and
+//!   `SolvisBackend::state_at` reports `found:false`, so the scene hides the
+//!   body and refetches rather than rendering a clamped position). The
+//!   clamping stays for batch callers (the CLI).
 //!
 //! Every component (x, y, z, vx, vy, vz) is interpolated independently — the
 //! interpolation is linear in the data, so this is exact for the polynomial

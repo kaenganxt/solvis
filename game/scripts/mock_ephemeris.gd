@@ -252,7 +252,9 @@ static func orbit_points(id: int, jd0: float, jd1: float, n: int) -> PackedVecto
 ## Moon's line close: `state_at(MOON)` includes Earth's motion, whose heliocentric
 ## path over one lunar month is an open ~700-unit epicycle.
 static func orbit_line_points(id: int, n: int) -> PackedVector3Array:
-	var info: Dictionary = BODIES[id]
+	var info: Dictionary = BODIES.get(id, {})
+	if info.is_empty():
+		return PackedVector3Array() # unknown id: no elements, no orbit shape
 	# Dictionary access yields a Variant; `:=` cannot infer through it, so the
 	# type is spelled out (this build's parser rejects the inference otherwise).
 	var period: float = info["period_days"]

@@ -24,6 +24,10 @@ func _initialize() -> void:
 		quit(1)
 		return
 	var sys = scene_res.instantiate() # untyped: dynamic dispatch, as in m5/m8
+	# M11: inject the mock provider through the harness seam — the app path
+	# now auto-selects the backend at startup (spawning the worker + firing
+	# the default-set batch); this layout probe stays offline + deterministic.
+	sys.set_provider(load("res://scripts/mock_ephemeris_provider.gd").new())
 	root.add_child(sys)
 	await process_frame
 	if sys.get_body_node(Mock.SUN) == null:

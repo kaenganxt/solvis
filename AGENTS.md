@@ -8,7 +8,7 @@ duplicates another:
 | Content | Lives in |
 |---|---|
 | Goal, repository layout, architecture, GDExtension API, Godot-side design, verification write-up, risks | `docs/architecture.md` |
-| Decision record (D1–D89, stable numbers cited across the repo) | `docs/decisions.md` |
+| Decision record (D1–D96, stable numbers cited across the repo) | `docs/decisions.md` |
 | NASA JPL Horizons API reconnaissance (load-bearing traps + fixtures) | `docs/horizons-api.md` |
 | Milestone history + change log | `CHANGELOG.md` |
 | Future improvements / open items | `PLAN.md` |
@@ -40,7 +40,7 @@ solvis/
 ├── game/              Godot 4.8 project
 │   ├── scenes/        SolarSystem3D.tscn, CameraRig.tscn
 │   ├── scripts/       app code only (D59)
-│   ├── tests/         m5/m6/m7/m8/m9_check.gd + render_smoke.gd (the gates)
+│   ├── tests/         m5/m6/m7/m8/m9/m11_check.gd + render_smoke.gd (the gates)
 │   ├── probes/        bg_probe.gd, light_probe.gd, anchor_probe.gd,
 │   │                  panel_layout_probe.gd, sphere_probe.gd (kept diagnostics)
 │   ├── assets/        textures/ (Solar System Scope set, CC BY 4.0 + CREDITS.md)
@@ -283,12 +283,13 @@ timeout 60  godot --headless --path game --script res://tests/m6_check.gd  # tim
 timeout 60  godot --headless --path game --script res://tests/m7_check.gd  # camera rig
 timeout 180 godot --headless --path game --script res://tests/m8_check.gd  # object panel + providers
 timeout 180 godot --headless --path game --script res://tests/m9_check.gd  # robustness: progress UI + source plumbing
+timeout 180 godot --headless --path game --script res://tests/m11_check.gd # real-data-first: window policy + backend-mode gating
 ```
 
 Under high machine load the engine's headless *teardown* can SIGSEGV after the
 verdict is printed (exit 139 despite `ALL CHECKS PASSED` — pre-existing race,
 §4). Run by hand, the marker line is the verdict; `scripts/check.sh` carries
-the same rule for its m5–m9 steps (nonzero exit + marker = pass, noted).
+the same rule for its m5–m11 steps (nonzero exit + marker = pass, noted).
 
 ### Visual gate (real rasterization — Xvfb + Mesa llvmpipe, no GPU needed)
 
@@ -327,14 +328,14 @@ Offline tests use the recorded fixtures in `backend/solvis-core/fixtures/`
 ### One command
 
 `./scripts/check.sh` runs every gate above in order (build → clippy → test →
-wasm → editor import → m5–m9 → render smoke), collects pass/fail per step, and
+wasm → editor import → m5–m11 → render smoke), collects pass/fail per step, and
 exits non-zero if anything failed. `--skip-render` omits the visual gate. The
 script is the executable mirror of this section — when a command changes here,
 change it there too.
 
 ## 7. Definition of done (per change / milestone)
 
-The standing gate set every milestone (M1–M10, `CHANGELOG.md`) was closed with:
+The standing gate set every milestone (M1–M11, `CHANGELOG.md`) was closed with:
 
 1. Editor import pass: **0 errors**.
 2. All `m*_check.gd` gates: **exit 0**.

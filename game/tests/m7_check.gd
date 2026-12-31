@@ -44,6 +44,7 @@ extends SceneTree
 ## for headless runs).
 
 const Mock := preload("res://scripts/mock_ephemeris.gd")
+const MockProviderScript := preload("res://scripts/mock_ephemeris_provider.gd")
 
 var _pass := 0
 var _fail := 0
@@ -121,6 +122,10 @@ func _test_rig_structure() -> void:
 	if scene == null:
 		return
 	var sys = scene.instantiate()
+	# M11: inject the mock provider through the harness seam BEFORE the tree —
+	# the app path now auto-selects the backend when the GDExtension is
+	# registered, and no gate may spawn the Horizons worker or touch the network.
+	sys.set_provider(MockProviderScript.new())
 	root.add_child(sys)
 	await process_frame
 	if sys.get_body_node(Mock.SUN) == null:
@@ -371,6 +376,10 @@ func _test_scene_integration() -> void:
 		_check(false, "SolarSystem3D.tscn loads (again)")
 		return
 	_sys = scene.instantiate()
+	# M11: inject the mock provider through the harness seam BEFORE the tree —
+	# the app path now auto-selects the backend when the GDExtension is
+	# registered, and no gate may spawn the Horizons worker or touch the network.
+	_sys.set_provider(MockProviderScript.new())
 	root.add_child(_sys)
 	await process_frame
 	if _sys.get_body_node(Mock.SUN) == null:

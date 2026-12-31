@@ -520,6 +520,17 @@ impl SolvisBackend {
     /// fallback — not a fresh TLIST spot-query). Returns `{found, jd, id, x, y,
     /// z, vx, vy, vz}` in km / km·s⁻¹, or `{found:false, message}` when no
     /// window covers `id`.
+    ///
+    /// M11 range honesty: the lookup gates on [`EphemerisWindow::
+    /// state_at_within`] — a window answers ONLY inside its sampled range
+    /// (the same 1e-9-inclusive `contains` check the scene mirrors), never
+    /// with the edge-clamped interpolation [`EphemerisWindow::state_at`]
+    /// would hand back. An out-of-range query therefore answers
+    /// `found:false` (+ a distinct message): the scene hides the body and
+    /// refetches the current policy cell instead of rendering a position
+    /// outside the data's validity period. The GDScript side
+    /// (window_policy.gd `covers`) uses the identical epsilon, so the
+    /// scene's visibility verdict and this flag can never disagree.
     #[func]
     pub fn state_at(&self, id: i64, jd: f64) -> VarDictionary {
         let mut d = VarDictionary::new();
@@ -534,20 +545,33 @@ impl SolvisBackend {
             self.worker.cache_window(id, &w);
             Some(w)
         });
-        match window.and_then(|w| w.state_at(jd)) {
-            Some(sv) => {
-                d.set("found", true);
-                d.set("x", sv.x_km);
-                d.set("y", sv.y_km);
-                d.set("z", sv.z_km);
-                d.set("vx", sv.vx_km_s);
-                d.set("vy", sv.vy_km_s);
-                d.set("vz", sv.vz_km_s);
-            }
+        match window {
             None => {
                 d.set("found", false);
                 d.set("message", "no window (or empty window) cached for this id");
             }
+            Some(w) => match w.state_at_within(jd) {
+                Some(sv) => {
+                    d.set("found", true);
+                    d.set("x", sv.x_km);
+                    d.set("y", sv.y_km);
+                    d.set("z", sv.z_km);
+                    d.set("vx", sv.vx_km_s);
+                    d.set("vy", sv.vy_km_s);
+                    d.set("vz", sv.vz_km_s);
+                }
+                None => {
+                    d.set("found", false);
+                    if w.records.is_empty() {
+                        d.set("message", "empty window cached for this id");
+                    } else {
+                        d.set(
+                            "message",
+                            "jd outside the cached window's sampled range — the data does not cover this instant",
+                        );
+                    }
+                }
+            },
         }
         d
     }

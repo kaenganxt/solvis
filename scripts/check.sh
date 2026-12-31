@@ -15,7 +15,7 @@ Usage: ./scripts/check.sh [options]
 Runs the full Solvis verification suite (AGENTS.md §6–§7):
   1. backend:  build the GDExtension, clippy (-D warnings), workspace tests,
                wasm32 check of solvis-core
-  2. frontend: Godot editor import pass, headless gates m5–m9
+  2. frontend: Godot editor import pass, headless gates m5–m11
   3. visual:   render_smoke.gd under Xvfb + Mesa llvmpipe (real rasterization)
 
 Options:
@@ -98,6 +98,7 @@ step_m6()     { run_godot_gate 60  res://tests/m6_check.gd; }
 step_m7()     { run_godot_gate 60  res://tests/m7_check.gd; }
 step_m8()     { run_godot_gate 180 res://tests/m8_check.gd; }
 step_m9()     { run_godot_gate 180 res://tests/m9_check.gd; }
+step_m11()    { run_godot_gate 180 res://tests/m11_check.gd; }
 
 # --- visual ------------------------------------------------------------------
 step_render() {
@@ -118,6 +119,7 @@ run_step "frontend: m6 time-system gates"    step_m6
 run_step "frontend: m7 camera-rig gates"     step_m7
 run_step "frontend: m8 object-panel gates"   step_m8
 run_step "frontend: m9 robustness gates"     step_m9
+run_step "frontend: m11 real-data gates"     step_m11
 if [ "$SKIP_RENDER" -eq 1 ]; then
   skip_step "visual: render smoke" "--skip-render"
 else

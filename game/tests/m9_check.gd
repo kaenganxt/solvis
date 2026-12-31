@@ -31,6 +31,7 @@ extends SceneTree
 ## cache is empty for headless runs.
 
 const Mock := preload("res://scripts/mock_ephemeris.gd")
+const MockProviderScript := preload("res://scripts/mock_ephemeris_provider.gd")
 const BackendProviderPath := "res://scripts/backend_ephemeris_provider.gd"
 
 var _pass := 0
@@ -121,7 +122,11 @@ func _test_progress_and_errors() -> void:
 	if scene_res == null:
 		_check(false, "SolarSystem3D.tscn loads")
 		return
-	var sys = scene_res.instantiate() # default mock provider (D49)
+	var sys = scene_res.instantiate()
+	# M11: inject the mock provider through the harness seam BEFORE the tree —
+	# the app path now auto-selects the backend when the GDExtension is
+	# registered, and no gate may spawn the Horizons worker or touch the network.
+	sys.set_provider(MockProviderScript.new())
 	root.add_child(sys)
 	await process_frame
 	if sys.get_body_node(Mock.SUN) == null:
@@ -134,9 +139,14 @@ func _test_progress_and_errors() -> void:
 	var ui = sys.get("_object_ui")
 	var bar: Variant = ui.get("_progress_bar")
 	var status: Variant = ui.get("_status_label")
-	var add_search: Variant = ui.get("_add_search") # Fetch resolves this field (D84)
-	var fetch_btn: Variant = ui.get("_fetch_button")
 	var rig = sys.get("_camera_rig")
+	# M11: the panel's mission-window row (search field + Fetch button) is
+	# gone — fetching is automatic — so this group submits through the M8
+	# scene API (request_mission_window) instead. The panel's landing
+	# status/focus path is gated on the USER-added set (decision 4); the
+	# harness registers the three ids so the status lines stay observable
+	# (the gate itself is pinned in m11_check).
+	ui.set("_user_added", {Mock.EARTH: true, Mock.MOON: true, Mock.MARS: true})
 
 	# Widget contract: the bar exists, is indeterminate (the worker has no
 	# partial-progress channel, D30/D77) and starts hidden; the scene exposes
@@ -158,18 +168,18 @@ func _test_progress_and_errors() -> void:
 	sys._backend_provider = fake # scripted session (harness-side injection)
 
 	# --- success flow: Earth (399), default window (now + 7 d @ 1d) ---------
-	add_search.text = "399"
-	fetch_btn.pressed.emit()
+	var n: int = sys.request_mission_window(Mock.EARTH, sys.sim_jd(), sys.sim_jd() + 7.0, "1d")
+	_check(n == 1, "request_mission_window enqueued one job")
 	_check(sys.pending_fetch_count() == 1, "submit tracks one in-flight job")
 	_check(bar.visible, "progress bar visible while the job is in flight")
-	_check(status.text.find("Window requested") >= 0, "panel reports the submission")
+	_check(status.text.find("in flight") >= 0, "panel reports the submission (fetch_progress -> status)")
 	var req: Array = fake.seen_requests[0]
 	_check(int(req[0][0]) == Mock.EARTH and req[3] == "1d",
 		"request_window got [399] and step '1d' (StepPolicy ladder default)")
 	# The scene opens at the wall clock (D90), so the default window bounds
 	# track sim_jd() — compare against it, not against the old J2000 default.
 	_check(abs(float(req[1]) - sys.sim_jd()) < 1e-6 and abs(float(req[2]) - (sys.sim_jd() + 7.0)) < 1e-6,
-		"window bounds are sim_jd() .. +7 d (blank fields default)")
+		"window bounds are sim_jd() .. +7 d (the old panel-default range)")
 
 	# Settle as an offline disk-cache serve; mark Earth known so the scene's
 	# provider chain switches to the fake's state.
@@ -193,9 +203,8 @@ func _test_progress_and_errors() -> void:
 		"provider chain switched to the session's own state (fake Earth at 1496 u)")
 
 	# --- failure WITH a cached window: the body keeps its window -----------
-	add_search.text = str(Mock.MOON)
+	sys.request_mission_window(Mock.MOON, sys.sim_jd(), sys.sim_jd() + 7.0, "1d")
 	fake.cached_windows[Mock.MOON] = {"found": true}
-	fetch_btn.pressed.emit()
 	_check(bar.visible and sys.pending_fetch_count() == 1, "second job in flight (bar visible)")
 	fake.queue.append({"id": Mock.MOON, "ok": false, "message": "Horizons endpoint returned HTTP 503", "source": ""})
 	settled = false
@@ -212,8 +221,7 @@ func _test_progress_and_errors() -> void:
 	_check(rig.follow_id == Mock.EARTH, "a failed fetch does not steal the camera focus")
 
 	# --- failure WITHOUT any cached window: plain failure report ------------
-	add_search.text = str(Mock.MARS)
-	fetch_btn.pressed.emit()
+	sys.request_mission_window(Mock.MARS, sys.sim_jd(), sys.sim_jd() + 7.0, "1d")
 	fake.queue.append({"id": Mock.MARS, "ok": false, "message": "no result block in response", "source": ""})
 	settled = false
 	for i in range(0, 30):

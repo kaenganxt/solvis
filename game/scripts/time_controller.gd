@@ -41,6 +41,12 @@ class_name TimeController
 ## the scene stays byte-stable for the headless harnesses.
 
 signal time_changed(jd: float)
+## M11: fired whenever the playback speed multiplier changes (set_speed) —
+## the scene re-evaluates its window policy tiers (span/step per body) right
+## away instead of waiting for its revalidation tick. Emission discipline
+## mirrors time_changed: only on an actual set (D55 — a harness that pins
+## the speed never hears a spurious announcement).
+signal speed_changed(mult: float)
 
 const MockTimeProviderScript := preload("res://scripts/mock_time_provider.gd")
 const BackendProviderPath := "res://scripts/backend_time_provider.gd"
@@ -127,7 +133,10 @@ func speed() -> float:
 	return _speed
 
 func set_speed(mult: float) -> void:
+	if mult == _speed:
+		return # no announcement for a no-op set (D55 discipline)
 	_speed = mult
+	speed_changed.emit(mult)
 
 ## User-facing set: clamp into the window and announce (the scrub paths).
 func set_jd(jd: float) -> void:

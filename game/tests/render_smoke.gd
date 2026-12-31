@@ -33,6 +33,7 @@ extends SceneTree
 ## renderer did not engage.
 
 const Mock := preload("res://scripts/mock_ephemeris.gd")
+const MockProviderScript := preload("res://scripts/mock_ephemeris_provider.gd")
 
 const OUT_DIR := "/tmp/opencode/solvis-render"
 
@@ -48,6 +49,10 @@ func _initialize() -> void:
 		return
 
 	_sys = scene.instantiate()
+	# M11: inject the mock provider through the harness seam BEFORE the tree —
+	# the app path now auto-selects the backend when the GDExtension is
+	# registered, and the smoke frame must stay deterministic/offline.
+	_sys.set_provider(MockProviderScript.new())
 	root.add_child(_sys)
 
 	# Let the tree wire up (_ready fires on the first frame) and the renderer

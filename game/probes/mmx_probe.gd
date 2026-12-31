@@ -34,7 +34,12 @@ func _init() -> void:
 	if scene_res == null:
 		print("MMX PROBE FAIL: SolarSystem3D.tscn missing")
 		quit(1)
-	var sys = scene_res.instantiate() # default mock provider (D49)
+	var sys = scene_res.instantiate()
+	# M11: inject the mock provider through the harness seam — the app path
+	# now auto-selects the backend at startup (which would fire the whole
+	# default-set batch); this probe keeps its controlled real session via
+	# ensure_backend_provider() in the add flow, exactly as before.
+	sys.set_provider(load("res://scripts/mock_ephemeris_provider.gd").new())
 	root.add_child(sys)
 	await process_frame
 	if sys.get_body_node(Mock.SUN) == null:
@@ -88,19 +93,18 @@ func _init() -> void:
 	print("[3] OBJ_DATA settled: has_body(-239)=%s layer=%s" % [sys.has_body(-239), sys.layer_of_body(-239)])
 	print("    status: %s" % status.text)
 
-	# --- 4) Fetch (the user's next click; the field still holds "mmx") --------
-	# The panel's default start is sim_jd() = J2000 — a date BEFORE MMX
-	# existed (launched 2026-10-19), so a default-date Fetch legitimately
-	# settles as "no ephemeris block found in response". Point the start
-	# field inside the mission window (2026-12-30 12:00 UT = JD 2461405.5)
-	# to exercise the full success path.
-	var start_edit: Variant = ui.get("_start_edit")
-	start_edit.text = "2461405.0"
+	# --- 4) the window fetch (M11: the panel's Fetch row is gone — fetching
+	# is automatic — but this probe drives the M8 scene API directly, the
+	# same wire the panel used). The sim's default instant is the wall clock;
+	# a window BEFORE MMX existed (launched 2026-10-19) legitimately settles
+	# as "no ephemeris block found in response" — point the fetch inside the
+	# mission window (2026-12-30 12:00 UT = JD 2461405.5) to exercise the
+	# full success path.
 	var r: Dictionary = ui.call("_resolve_target", add_search.text.strip_edges())
 	var rid: int = int(r["id"])
 	print("[4] resolve '%s' -> %d (found=%s) ; has_body(-239)=%s" % [add_search.text, rid, bool(r["found"]), sys.has_body(-239)])
-	ui.call("_on_fetch_pressed")
-	print("    after Fetch: pending=%d" % sys.pending_fetch_count())
+	var n: int = sys.request_mission_window(rid, 2461405.0, 2461412.0, "1d")
+	print("    after request_mission_window: pending=%d (enqueued=%d)" % [sys.pending_fetch_count(), n])
 	print("    status: %s" % status.text)
 
 	# --- 5) the window settle (REAL network; wall-clock bound) ----------------
@@ -109,6 +113,10 @@ func _init() -> void:
 		await process_frame
 	print("[5] window settled: status = %s" % status.text)
 	if sys.has_body(-239):
+		# M11 range honesty: state_at answers found:false OUTSIDE the
+		# sampled range — pin the sim instant inside the fetched window so
+		# the position readout is the backend's (not the mock's zeros).
+		sys.set_time_jd(2461408.0)
 		var p: Vector3 = sys.call("_state_units", -239) # backend-served once the window lands (D58)
 		print("    MMX heliocentric position: %s (units)" % p)
 	print("MMX PROBE DONE")

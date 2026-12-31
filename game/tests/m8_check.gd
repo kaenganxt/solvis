@@ -13,21 +13,27 @@ extends SceneTree
 ##       (disk cache, D35 — offline-safe), layer mapping. No bare
 ##       `SolvisBackend` identifier anywhere: the file parses without the
 ##       extension (same pattern as m6 group (b)).
-##   (c) SolarSystem3D scene + UiObjectPanel integration (mock-first):
+##   (c) SolarSystem3D scene + UiObjectPanel integration (mock provider
+##       injected through the M11 set_provider seam — the app path now
+##       auto-selects the backend, and no gate may spawn the worker):
 ##       panel built with all layers on, NO implicit backend session at
-##       startup (D65), layer toggles via scene API AND checkbox wiring,
-##       catalog search filter + selection focus, search & add result
-##       population (D84/D86 — a miss query opts in to the backend; local
-##       hits and bare IDs stay mock-first), add_body_from_meta meta
-##       pipeline (nil radius -> clamp), the public M8 API surface.
+##       startup, layer toggles via scene API AND checkbox wiring, the M11
+##       scene object list (roster contents, layer-filtered, selection
+##       focus), search & add result population (D84/D86 — a miss query
+##       opts in to the backend; local hits and bare IDs stay mock-first),
+##       add_body_from_meta meta pipeline (nil radius -> clamp), the public
+##       M8 API surface.
 ##   (d) backend mission-window flow (skipped without the extension):
 ##       lazy session opt-in, search & add through the panel (already-rendered
 ##       status; the 400-trap select moved to the END of the group — M10
 ##       turns catalog-external adds into an async OBJ_DATA fetch
 ##       whose settle could land after the Earth window's and overwrite
-##       the status), panel-driven Fetch with a disk-cache-covered
-##       JD range (offline-safe), poll-to-settle, camera focus on success,
-##       backend-served state after the window lands.
+##       the status), scene-level request_mission_window (M11 removed the
+##       panel's Fetch row — fetching is automatic — the M8 API stays) with
+##       a disk-cache-covered JD range (offline-safe), poll-to-settle, and
+##       backend-served state after the window lands (a default-set body's
+##       landing is quiet by design — M11 decision 4; the panel's focus
+##       gate is pinned in m11_check).
 ##   (e) M10 OBJ_DATA physical-data flow (scripted fake, NO network):
 ##       search & add on a catalog-external id -> request_obj_data -> poll
 ##       drain -> physical_data_settled -> the panel adds (or updates) the
@@ -299,7 +305,11 @@ func _test_scene_panel() -> void:
 	_check(scene_res != null, "SolarSystem3D.tscn loads")
 	if scene_res == null:
 		return
-	var sys = scene_res.instantiate() # no _init args -> default mock provider (D49)
+	var sys = scene_res.instantiate()
+	# M11: inject the mock provider through the harness seam BEFORE the tree —
+	# the app path now auto-selects the backend when the GDExtension is
+	# registered, and no gate may spawn the Horizons worker or touch the network.
+	sys.set_provider(MockProviderScript.new())
 	root.add_child(sys)
 	await process_frame
 	if sys.get_body_node(Mock.SUN) == null:
@@ -352,34 +362,36 @@ func _test_scene_panel() -> void:
 	moons.button_pressed = true
 	_check(sys.get_body_node(Mock.MOON).visible, "Moons checkbox ON restores the Moon layer")
 
-	# Search filter: name/id substring, case-insensitive. NOTE: in this build
-	# LineEdit.text_changed does NOT fire on programmatic text sets (probed
-	# 2026-12-29 — the D56 quirk class), so the harness drives the handler
-	# directly through call() — the same idiom m7 uses for button handlers.
-	var search: Variant = ui.get("_search_edit")
-	var list: Variant = ui.get("_catalog_list")
-	search.text = "moon"
-	ui.call("_on_search_changed", "moon")
-	_check(list.item_count == 1, "search 'moon' narrows the catalog to 1 entry")
-	_check(int(list.get_item_metadata(0)) == Mock.MOON, "the one entry is the Moon (metadata carries the id)")
-	search.text = "399"
-	ui.call("_on_search_changed", "399")
-	_check(list.item_count == 1 and int(list.get_item_metadata(0)) == Mock.EARTH, "search '399' matches Earth by id")
-	search.text = ""
-	ui.call("_on_search_changed", "")
-	_check(list.item_count == 12, "empty search restores the full catalog")
-
-	# Selection focuses the camera on the clicked body.
+	# Scene object list (M11): the scene's OWN roster replaces the old
+	# catalog browser — 12 default-set bodies, metadata carries the id, and
+	# the layer checkboxes filter the list too (they hid 3D bodies only
+	# before). Mock mode: every body's data state is "valid" (the provider
+	# answers analytically) — no ⚠ prefixes (the M11 gating is pinned in
+	# m11_check against a scripted backend-mode session).
+	var scene_list: Variant = ui.get("_scene_list")
+	var scene_info: Variant = ui.get("_scene_info")
+	_check(scene_list != null, "scene object list exists (replaces the catalog browser)")
+	_check(scene_list.item_count == 12, "scene list shows the full 12-body roster")
 	var earth_idx := -1
-	for i in range(0, list.item_count):
-		if int(list.get_item_metadata(i)) == Mock.EARTH:
+	for i in range(0, scene_list.item_count):
+		if int(scene_list.get_item_metadata(i)) == Mock.EARTH:
 			earth_idx = i
-	_check(earth_idx >= 0, "Earth present in the unfiltered list")
-	list.item_selected.emit(earth_idx)
+	_check(earth_idx >= 0, "Earth present in the scene list")
+	moons.button_pressed = false
+	_check(scene_list.item_count == 11, "moons OFF filters the Moon out of the roster view")
+	moons.button_pressed = true
+	_check(scene_list.item_count == 12, "moons ON restores the full roster view")
+
+	# Selection focuses the camera on the clicked body (the old browser's
+	# behaviour, now gated on the data state in backend mode). NOTE: in this
+	# build LineEdit.text_changed does NOT fire on programmatic text sets —
+	# the harness drives panel handlers directly through call()/emit(), the
+	# same idiom m7 uses for button handlers.
+	scene_list.item_selected.emit(earth_idx)
 	var rig = sys.get("_camera_rig")
-	_check(rig.follow_id == Mock.EARTH, "catalog selection focuses the camera on Earth")
-	var info: Variant = ui.get("_catalog_info")
-	_check(info.text.find("Earth") >= 0, "browser info line names the focused body")
+	_check(rig.follow_id == Mock.EARTH, "scene list selection focuses the camera on Earth")
+	_check(scene_info != null and scene_info.text.find("Earth") >= 0,
+		"scene info line names the focused body")
 
 	# Search & add (D84/D86): live results while typing. D86: a query the
 	# local catalog cannot answer opts in to the backend right here —
@@ -494,6 +506,7 @@ func _test_backend_flow() -> void:
 		_check(false, "SolarSystem3D.tscn loads")
 		return
 	var sys2 = scene_res.instantiate()
+	sys2.set_provider(MockProviderScript.new()) # M11: mock injected (no auto-backend in gates)
 	root.add_child(sys2)
 	await process_frame
 	if sys2.get_body_node(Mock.SUN) == null:
@@ -525,16 +538,14 @@ func _test_backend_flow() -> void:
 		"panel add(301): Moon is in the mock catalog -> 'already rendered'")
 	_check(sys2.has_body(Mock.MOON), "Moon stays rendered exactly once")
 
-	# Panel-driven mission-window Fetch with a DISK-CACHE-COVERED range
-	# (Earth window 2000-01-01..08 @1d = JD 2451544.5..2451551.5; the panel
-	# defaults to start = sim_jd() = J2000 = 2451545.0, days 6 -> t1 2451551.0,
-	# strictly inside the cached window -> the worker serves offline).
-	add_search.text = "399" # Fetch resolves the search field (D84)
-	var days_edit: Variant = ui2.get("_days_edit")
-	days_edit.text = "6"
-	var fetch_btn: Variant = ui2.get("_fetch_button")
-	fetch_btn.pressed.emit()
-	_check(status.text.find("Window requested") >= 0, "fetch submitted (non-blocking, D30)")
+	# Scene-level mission-window fetch with a DISK-CACHE-COVERED range
+	# (the recorded Earth fixture: 2000-01-01 12:00 .. 2000-01-07 12:00 @1d,
+	# JD J2000 .. +6 — the same window m9 group (b) pins on disk). M11 removed
+	# the panel's Fetch row — fetching is fully automatic now — but the M8
+	# scene API (request_mission_window) stays, and this group pins the wire
+	# end to end: non-blocking submit, poll-to-settle, backend-served state.
+	var n2: int = sys2.request_mission_window(Mock.EARTH, Mock.J2000, Mock.J2000 + 6.0, "1d")
+	_check(n2 >= 1, "request_mission_window submitted (non-blocking, D30)")
 	var pending = sys2.get("_pending_fetches")
 	_check(pending.size() >= 1, "scene tracks the in-flight job")
 
@@ -546,16 +557,18 @@ func _test_backend_flow() -> void:
 			settled = true
 			break
 	_check(settled, "mission-window job settled within the frame budget (disk-cache serve)")
-	_check(status.text.find("Window ready") >= 0, "status reports the window landed (offline cache serve)")
-
-	# On success the panel focuses the camera on the body.
-	var rig2 = sys2.get("_camera_rig")
-	_check(rig2.follow_id == Mock.EARTH, "camera focused on Earth after the window landed")
-	_check(status.text.find("camera following") >= 0, "status mentions the camera handoff")
+	# M11 (decision 4): a DEFAULT-set body's landing is quiet — no camera
+	# focus, no status churn (the panel focuses only user-added ids; the
+	# gate itself is pinned in m11_check). The state-source switch below is
+	# the landing's real observable.
 
 	# The state source switched: Earth now interpolates from the backend's
 	# cached window (Rust-side, D58) — measurably different from the mock
-	# Kepler approximation, and at a sane heliocentric distance.
+	# Kepler approximation, and at a sane heliocentric distance. Pin the sim
+	# instant INSIDE the fetched window first: M11 range honesty means the
+	# backend answers found:false outside the sampled range, so an unpinned
+	# wall-clock instant would fall back to the mock instead of switching.
+	sys2.set_time_jd(Mock.J2000 + 1.0)
 	var v_units: Vector3 = sys2.call("_state_units", 399)
 	var mst = Mock.state_at(399, Mock.J2000)
 	var mock_units := Vector3(float(mst[0]) / 100000.0, float(mst[1]) / 100000.0, float(mst[2]) / 100000.0)
@@ -631,7 +644,8 @@ func _test_objdata_flow() -> void:
 	if scene_res == null:
 		_check(false, "SolarSystem3D.tscn loads")
 		return
-	var sys3 = scene_res.instantiate() # default mock provider (D49)
+	var sys3 = scene_res.instantiate()
+	sys3.set_provider(MockProviderScript.new()) # M11: mock injected (no auto-backend in gates)
 	root.add_child(sys3)
 	await process_frame
 	if sys3.get_body_node(Mock.SUN) == null:
@@ -784,7 +798,8 @@ func _test_mb_catalog_flow() -> void:
 	if scene_res == null:
 		_check(false, "SolarSystem3D.tscn loads")
 		return
-	var sys4 = scene_res.instantiate() # default mock provider (D49)
+	var sys4 = scene_res.instantiate()
+	sys4.set_provider(MockProviderScript.new()) # M11: mock injected (no auto-backend in gates)
 	root.add_child(sys4)
 	await process_frame
 	if sys4.get_body_node(Mock.SUN) == null:
@@ -932,6 +947,7 @@ func _test_mb_catalog_flow() -> void:
 	# immediately. This is the offline steady state: the listing is
 	# near-static, so later sessions never touch the network for it.
 	var sys5 = scene_res.instantiate()
+	sys5.set_provider(MockProviderScript.new()) # M11: mock injected (no auto-backend in gates)
 	root.add_child(sys5)
 	await process_frame
 	if sys5.get_body_node(Mock.SUN) == null:

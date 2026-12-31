@@ -115,9 +115,26 @@ impl EphemerisWindow {
     /// `jd` when the window has enough samples ([`crate::interp::cubic_lagrange`]);
     /// falls back to linear interpolation near the edges and single-sample
     /// windows. Returns `None` only for an empty window, and clamps to the
-    /// window edges for out-of-range queries (the adapter refetches on drift).
+    /// window edges for out-of-range queries — the CLAMPING is for batch
+    /// callers (the CLI): the adapter gates out-of-range queries instead via
+    /// [`Self::state_at_within`] (M11 range honesty — the scene hides the
+    /// body and refetches rather than rendering a clamped position).
     pub fn state_at(&self, jd: f64) -> Option<StateVector> {
         if self.records.is_empty() {
+            return None;
+        }
+        interp::evaluate(&self.records, jd)
+    }
+
+    /// Range-honest evaluation (M11): `Some` ONLY when `jd` lies inside the
+    /// sampled range ([`Self::contains`], 1e-9 inclusive) — `None` for every
+    /// out-of-range query and for an empty window, never an edge-clamped
+    /// answer. The adapter (SolvisBackend::state_at) turns this into
+    /// `found:false`, so the scene hides the body and refetches instead of
+    /// showing an interpolated position outside the data's validity period.
+    /// The two evaluators differ exactly on out-of-range queries.
+    pub fn state_at_within(&self, jd: f64) -> Option<StateVector> {
+        if !self.contains(jd) {
             return None;
         }
         interp::evaluate(&self.records, jd)
@@ -229,6 +246,33 @@ mod tests {
         assert!(!w.contains(0.5));
         assert!(w.state_at(2.5).is_some());
         assert!(EphemerisWindow::new(key.clone(), vec![]).state_at(2.0).is_none());
+    }
+
+    /// M11 range honesty: state_at_within answers None OUTSIDE the sampled
+    /// range (the adapter's found:false gate — the scene hides the body and
+    /// refetches instead of rendering a clamped position), while state_at
+    /// keeps its edge-clamping semantics for batch callers. The two differ
+    /// exactly on out-of-range queries; inside the range (inclusive edges,
+    /// 1e-9 epsilon) they agree.
+    #[test]
+    fn state_at_within_gates_the_range() {
+        let key = CacheKey { id: 301, center: "@10".into(), start: "1".into(), stop: "3".into(), step: "1d".into() };
+        let recs = vec![sample(1.0), sample(2.0), sample(3.0)];
+        let w = EphemerisWindow::new(key.clone(), recs);
+        // Inside the range: both evaluators answer.
+        assert!(w.state_at_within(2.5).is_some());
+        assert!(w.state_at_within(1.0).is_some(), "inclusive start");
+        assert!(w.state_at_within(3.0).is_some(), "inclusive stop");
+        // Outside: the gated evaluator refuses, the clamping one serves the
+        // edge (they differ EXACTLY here).
+        assert!(w.state_at_within(0.5).is_none(), "before the first sample");
+        assert!(w.state_at_within(4.0).is_none(), "after the last sample");
+        assert!(w.state_at(0.5).is_some(), "state_at keeps clamping (batch callers)");
+        assert!(w.state_at(100.0).is_some(), "state_at clamps far queries too");
+        // The epsilon band matches contains(): just outside it refuses.
+        assert!(w.state_at_within(3.0 + 2e-9).is_none());
+        // Empty window: no range, no answer.
+        assert!(EphemerisWindow::new(key.clone(), vec![]).state_at_within(2.0).is_none());
     }
 
     #[test]

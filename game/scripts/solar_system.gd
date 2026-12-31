@@ -30,13 +30,28 @@ class_name SolarSystem3D
 ##
 ## M8 (object management): ALL ephemeris/catalog data access goes through the
 ## injectable *ephemeris provider* (D64 interface, formalised here):
-## mock_ephemeris_provider.gd by default (D49 — deterministic, offline, no
-## worker), backend_ephemeris_provider.gd when the panel's search & add flow
-## opts in (runtime-loaded, never auto-selected: SolvisBackend.new() spawns
-## the Horizons worker — see D64). The scene adds the M8 HUD (layer toggles,
-## catalog browser, search & add + mission-window lazy fetch) as a third
-## CanvasLayer panel, and exposes set_layer_visible()/add_body()/sim_jd()
-## for it.
+## mock_ephemeris_provider.gd or backend_ephemeris_provider.gd (the same
+## interface, plus the window-session ops). M11: the BACKEND is the default
+## data source from startup — the scene auto-selects the backend provider
+## when the GDExtension is registered (runtime load() behind the ClassDB
+## guard, D57 discipline), falls back to the mock provider with a status
+## note when it is not, and never auto-selects for an INJECTED provider
+## (the harness seam: set_provider()). The scene adds the HUD panels (layer
+## toggles + scene object list, search & add) and exposes set_layer_visible
+## /add_body/remove_body/sim_jd for them.
+##
+## M11 (real-data-first): the default body set (DEFAULT_BODY_IDS below) is
+## fetched automatically at startup — window jobs grouped per STEP_SIZE
+## class + one MB-listing warm-up (the name source for catalog-external
+## members like Voyager 1, D85/D87) — with the indeterminate progress bar
+## showing while they fly. Fetching stays automatic forever after: a
+## speed-tier change or a scrub past a window's coverage submits the
+## grid-aligned refetch (window_policy.gd) and the disk cache makes revisits
+## network-free. Bodies whose current instant lies outside their data's
+## validity are HIDDEN (no interpolated position, no mock fallback in
+## backend mode) and carry a ⚠ in the object panel's scene list until data
+## lands. Positions are camera-relative per D47; orbit lines ride the
+## landed windows' native-cadence samples (M10 chain, _orbit_points).
 
 ## Mock ephemeris is reached via preload (not a `class_name` reference) so this
 ## script — and the scene that hosts it — resolves headlessly without depending
@@ -48,9 +63,29 @@ const Mock := preload("res://scripts/mock_ephemeris.gd")
 const MockEphemerisProviderScript := preload("res://scripts/mock_ephemeris_provider.gd")
 ## Backend provider: NEVER preloaded (its bare `SolvisBackend` global does not
 ## resolve without the extension — D57/D64). Path only; runtime `load()` behind
-## a ClassDB.class_exists guard, on first user opt-in.
+## a ClassDB.class_exists guard — M11: at startup (backend-first) and on first
+## user opt-in when the scene runs on the mock.
 const BackendProviderPath := "res://scripts/backend_ephemeris_provider.gd"
+## M11 window policy: pure static functions (speed tier -> grid-aligned cell
+## + STEP_SIZE), no Godot deps — a preload is safe (same class of script as
+## the Mock pair above; nothing here references a global class).
+const WindowPolicyScript := preload("res://scripts/window_policy.gd")
 const UiObjectPanelScript := preload("res://scripts/ui_object_panel.gd")
+
+## M11 default body set — the bodies the scene renders and fetches at startup,
+## in build order. Editable here (the plan's "configurable default set"): the
+## same 12 the mock catalog has always shipped (Sun, Mercury, Venus, Earth,
+## Moon, Mars, Jupiter, Saturn, Uranus, Neptune, Pluto, Voyager 1). The set
+## is scene-owned, NOT provider-owned: the backend catalog lacks Voyager 1
+## (catalog-external) yet the default set still includes it — its name
+## resolves from the MB-listing warm-up (D85/D87, see _apply_listing_names).
+const DEFAULT_BODY_IDS := [10, 199, 299, 399, 301, 499, 599, 699, 799, 899, 999, -31]
+## Layers for default-set bodies the provider catalog cannot classify: the
+## backend catalog answers has(-31) == false, so layer_of() would misfile
+## Voyager 1 as a planet — the scene's own table decides (the mock provider
+## classifies it correctly on its own, so this only ever fires in backend
+## mode). Add rows here when the default set grows a catalog-external member.
+const EXTERNAL_LAYERS := {-31: "spacecraft"}
 ## M10: the display-options HUD (size factor + label/orbit toggles) and
 ## the Sun glow shader. Shaders are plain resources (not global script
 ## classes), so a preload is safe here — the editor-cache concern that
@@ -84,6 +119,27 @@ signal physical_data_settled(id: int, ok: bool, message: String, meta: Dictionar
 ## poll-driven (D30 — the drain in _process emits it; the worker never
 ## signals).
 signal horizons_catalog_settled(ok: bool, message: String, entries: Array)
+
+## M11: the scene's body roster changes — emitted by _add_body / remove_body.
+## The object panel's scene object list rebuilds on both (the list IS the
+## scene roster now, replacing the old catalog browser).
+signal body_added(id: int)
+signal body_removed(id: int)
+
+## M11 validity gating: a body's ephemeris data state moved — "pending" (no
+## window yet, job in flight), "valid" (the current instant lies inside the
+## cached window's sampled range — the body renders), "stale" (coverage lost,
+## refetch submitted — hidden) or "failed" (last fetch errored — hidden, ⚠;
+## retried on the next cell/tier change, never in a loop). The panel's scene
+## list shows ⚠ on anything but "valid" and never focuses a hidden body.
+signal body_data_state_changed(id: int, state: String)
+
+## M11: a one-line data-source note for the panel's status readout — the
+## mock-fallback note (extension absent, decided at startup) or an aggregated
+## startup-failure report. Per-body failures stay QUIET (the sidebar's ⚠ is
+## the indicator); this signal is the aggregate voice (decision 4: background
+## settles never churn the status line).
+signal data_status(message: String)
 
 ## M6 time system: the sim clock + its HUD panel are preloaded the same way —
 ## the global-script-class cache is empty until an editor import pass runs, so
@@ -161,17 +217,40 @@ var _time_ui # UiTimePanel instance
 ## M7 camera rig + HUD panel (same untyped convention as the M6 pair).
 var _camera_rig # CameraRig instance (owns the Camera + FreeCamera nodes)
 var _camera_ui # UiCameraPanel instance
-## M8 object management: ephemeris provider (injected or mock by default —
-## D64: the backend provider is never auto-selected, it spawns the worker),
-## per-layer visibility, static states for catalog-external bodies, the
-## lazily-created backend session, and the object HUD panel.
-var _provider # ephemeris provider (mock_ephemeris_provider.gd by default)
+## M8 object management: ephemeris provider (M11: the BACKEND session when the
+## extension is registered — it implements the full provider interface plus the
+## window-session ops — or the mock when injected by a harness / used as the
+## offline fallback), per-layer visibility, static states for catalog-external
+## bodies, the backend session, and the object HUD panel.
+var _provider # ephemeris provider (resolved in _ready: injected > backend > mock)
 var _layer_visible := {"planets": true, "moons": true, "spacecraft": true}
-var _backend_provider # backend_ephemeris_provider.gd session — null until first opt-in (D49/D64)
-var _pending_fetches := [] # ids with an in-flight mission-window job (M8 lazy fetch; polled in _process)
+var _backend_provider # backend session — M11: the resolved provider ITSELF in backend mode; null in mock mode until first opt-in
+var _using_backend := false # M11: real-data mode — the provider carries window-session ops (request_window); positions come from the backend ONLY (no mock fallback, validity gating on)
+var _pending_fetches := [] # ids with an in-flight mission-window job (M8 lazy fetch; M11 automatic refetches; polled in _process)
 var _pending_objdata := [] # ids with an in-flight OBJ_DATA physical-data job (M10; same drain)
 var _pending_mb := false # D85: an in-flight full-MB-listing job (singleton — a flag, not an id list; same drain)
 var _object_ui # UiObjectPanel instance
+## M11 startup fetch bookkeeping: _startup_submitted gates the revalidation
+## machinery until the startup batch is in flight (the _ready clock jump must
+## not trigger per-body submits before the grouped ones go out); _startup_ids
+## holds the batch's ids so the aggregate failure note fires exactly once —
+## when the batch's OWN jobs drain (later refetch settles landing mid-batch
+## must not skew the count) — and _startup_failed counts that batch's failures.
+var _startup_submitted := false
+var _startup_ids := [] # Array — membership, erase on settle
+var _startup_failed := 0
+## M11 revalidation throttle state (see _process / set_time_jd / _on_speed_
+## changed): wall-clock ms and the instant of the last coverage evaluation.
+var _last_revalidate_ms := 0
+var _last_revalidate_jd := -1.0e18
+## M11: resolved display names for catalog-external bodies (the MB listing /
+## OBJ_DATA override the provider's "ID %d" placeholder — Voyager 1 at
+## startup); id -> name.
+var _name_overrides := {}
+## M11: the one-line data-source note (mock fallback at startup, or the
+## aggregated startup-failure report) — the panel's status readout opens with
+## it (data_note()).
+var _data_note := ""
 ## M10 display options (ui_display_panel.gd drives these): the size factor
 ## on the rendered body radii (D90: the slider value IS the total factor —
 ## 1x = true size, 50 = the default exaggeration; the visibility floor and
@@ -186,20 +265,75 @@ var _size_multiplier := 50.0
 var _labels_visible := true
 var _orbits_visible := true
 
+## M11 revalidation cadence: the coverage/policy sweep runs at most every
+## REVALIDATE_MS while the sim plays (the _process tick), immediately on a
+## scrub that jumped at least span/32 days, and immediately on a speed
+## change. A failed body retries at most once per REVALIDATE_STORM_MS (and
+## only when its cell or tier moved) — offline starts stay quiet, not a
+## resubmit storm.
+const REVALIDATE_MS := 250
+const REVALIDATE_STORM_MS := 1000
+
+## Constructor seam (kept for compatibility): a non-null provider is the
+## INJECTED one — _resolve_provider() leaves it alone, so a harness-built
+## scene never spawns the real worker. The app path (no argument) resolves
+## the provider in _ready(): backend first (M11), mock as the offline
+## fallback.
 func _init(provider = null) -> void:
 	if provider != null:
-		_provider = provider
+		set_provider(provider)
+
+## M11 harness seam: inject an ephemeris provider BEFORE add_child. An
+## injected provider is never replaced by the auto-selection chain — the
+## headless gates (m5–m11, render_smoke) inject the mock (or a scripted
+## fake) so no gate spawns the Horizons worker or touches the network. A
+## provider carrying the window-session ops (request_window — the backend
+## session, or an m11-style hybrid fake) puts the scene in real-data mode
+## (_using_backend): validity gating and automatic fetching turn on.
+func set_provider(p) -> void:
+	_provider = p
+	_using_backend = p != null and p.has_method("request_window")
+	# M11: mirror _resolve_provider's assignment — in backend mode the
+	# session IS the scene provider (_backend_provider = p), so the drain,
+	# the startup batch and the revalidation machinery all wire up to an
+	# INJECTED backend-mode provider (the m11 harness's fake). In mock mode
+	# _backend_provider stays null: ensure_backend_provider() remains the
+	# user-action-only opt-in point (D64), and harnesses that want a
+	# scripted session inject it directly into _backend_provider (m9's
+	# pattern — that injection does NOT flip the mode flag).
+	_backend_provider = p if _using_backend else null
+
+## M11 provider resolution (app path only — an injected provider short-
+## circuits): the REAL Horizons backend when the GDExtension is registered,
+## the mock provider otherwise. This overrides D65's "never auto-selected"
+## (recorded as a new D-row): M11 makes real data the default from startup.
+## D57's load discipline still holds verbatim — runtime load() behind the
+## ClassDB.class_exists guard, never a preload, no bare `SolvisBackend`
+## identifier in this script — and the backend session IS the scene provider
+## in this mode (backend_ephemeris_provider.gd implements the full provider
+## interface plus the session ops), so _backend_provider points at the same
+## object. Extension absent: mock fallback + the status note (decision 3 —
+## the app and every gate keep working offline).
+func _resolve_provider() -> void:
+	if _provider != null:
+		return # injected (set_provider / _init arg) — never auto-selected
+	if ClassDB.class_exists("SolvisBackend"):
+		var script: Script = load(BackendProviderPath)
+		_provider = script.new()
+		_backend_provider = _provider # the session IS the scene provider
+		_using_backend = true
 	else:
-		# Default: the mock provider — deterministic and offline (D49). The
-		# backend provider is opt-in via the panel's search & add flow (D64):
-		# constructing SolvisBackend spawns the Horizons worker, so a scene
-		# built in a harness must never trigger it implicitly.
 		_provider = MockEphemerisProviderScript.new()
+		_data_note = "Backend unavailable — showing simulated data (mock ephemeris)."
 
 func _ready() -> void:
 	if _built:
 		return
 	_built = true
+	# M11: resolve the ephemeris provider BEFORE building — backend-first
+	# when the extension is registered, mock fallback (with a status note)
+	# when it is not; an injected provider (harness) wins over both.
+	_resolve_provider()
 	_build()
 	# Default view: camera pulled back to frame the inner system.
 	# Framing tuned so the Sun's 100-unit disc sits fully inside the 60 deg
@@ -221,6 +355,9 @@ func _ready() -> void:
 	_time_controller.name = "TimeController"
 	add_child(_time_controller)
 	_time_controller.time_changed.connect(set_time_jd)
+	# M11: a speed change can move the window tier (span/step) — the scene
+	# re-evaluates every body's coverage right away (see _on_speed_changed).
+	_time_controller.speed_changed.connect(_on_speed_changed)
 	_time_controller.jump_to_now() # emits time_changed -> set_time_jd(now)
 	_time_ui = UiTimePanelScript.new()
 	_time_ui.name = "TimeUI"
@@ -247,6 +384,14 @@ func _ready() -> void:
 	_display_ui.name = "DisplayUI"
 	_display_ui.scene = self
 	add_child(_display_ui)
+	# M11 startup (backend mode only): submit the default set's trajectory
+	# windows + the MB-listing warm-up — AFTER the clock is set (jump_to_now
+	# above: the cells are computed against NOW) and AFTER the panels listen
+	# (the progress bar shows while the batch flies). Bodies become visible
+	# as their windows land; no camera auto-focus on background landings
+	# (decision 4).
+	if _using_backend:
+		_begin_startup_fetch()
 
 func _build() -> void:
 	# Root anchor that will track the camera.
@@ -294,13 +439,16 @@ func _build() -> void:
 	world_env.environment = env
 	add_child(world_env)
 
-	# Bodies in deterministic catalog order (M8: the order comes from the
-	# provider, not from a hardcoded catalog — mock and backend both sort).
-	for id in _provider.catalog_ids():
+	# Bodies in the scene-owned default-set order (M11: DEFAULT_BODY_IDS,
+	# not the provider's catalog — the set is configurable here and stays
+	# identical across providers; the backend catalog lacks Voyager 1 yet
+	# the default set renders it, D85/D87 name fallback included).
+	for id in DEFAULT_BODY_IDS:
 		_add_body(id)
 
-	# Orbit lines for every body that has a closed orbit.
-	for id in _provider.catalog_ids():
+	# Orbit lines for every body that has a closed orbit (provider-shaped:
+	# planets/moons/dwarf planets claim one; stars/spacecraft/unknown do not).
+	for id in DEFAULT_BODY_IDS:
 		if _provider.has_orbit_line(id):
 			_add_orbit_line(id)
 
@@ -411,12 +559,22 @@ func _add_body(id: int, meta: Dictionary = {}) -> void:
 	_universe_root.add_child(label)
 
 	var layer := _layer_for(id, meta)
+	# M11: the display name is recorded (the MB-listing / OBJ_DATA overrides
+	# rename it later — _set_body_name) and the ephemeris data state starts
+	# PENDING in backend mode (hidden until the first window lands) and
+	# VALID in mock mode (the provider answers everything, analytically).
+	var disp_name := _body_name(id, meta)
 	var rec: Dictionary = {
 		"node": node,
 		"label": label,
 		"radius_units": r,
 		"label_off": 0.0, # _apply_radius() below fills it
 		"layer": layer,
+		"name": disp_name,
+		"data_state": "pending" if _using_backend else "valid",
+		"failed_cell": -1.0e18, # retry-gating bookkeeping (see _revalidate_body)
+		"failed_tier": -1,
+		"failed_ms": 0,
 		"radius_km": _meta_radius(id, meta),
 		"tilt_deg": tilt_deg,
 		"spin_hr": spin_hr,
@@ -427,12 +585,12 @@ func _add_body(id: int, meta: Dictionary = {}) -> void:
 	# Mesh radii + label pixel size + standoff from the rendered radius
 	# (shared with set_size_multiplier / update_body_from_meta).
 	_apply_radius(rec, r)
-	# Layer toggles apply to bodies added at runtime too: honour the current
-	# visibility state right away (all layers default ON — the M5/M7 visual
-	# baseline is untouched unless the user toggles).
-	if not bool(_layer_visible.get(layer, true)):
-		node.visible = false
-		label.visible = false
+	# Layer toggles AND the M11 data state compose into one visibility
+	# verdict (_apply_visibility): all layers default ON, and a backend-mode
+	# body stays hidden while its data is pending — the roster lists it with
+	# ⚠ instead.
+	_apply_visibility(id)
+	body_added.emit(id)
 
 ## Rendered radius in units: real km → units, × the size factor — the display
 ## slider's value IS the total factor (D90: 1x = true real-world size, 50 =
@@ -490,6 +648,12 @@ func _body_texture(id: int, meta: Dictionary) -> Texture2D:
 func _body_name(id: int, meta: Dictionary) -> String:
 	if meta.has("name"):
 		return String(meta["name"])
+	# M11: the MB-listing / OBJ_DATA override — catalog-external default-set
+	# bodies (Voyager 1) carry the provider's "ID %d" placeholder until the
+	# listing settles; _set_body_name replaces it everywhere (record, label,
+	# node) from then on.
+	if _name_overrides.has(id):
+		return String(_name_overrides[id])
 	return _provider.body_name(id)
 
 func _body_color(id: int, meta: Dictionary) -> Color:
@@ -548,6 +712,11 @@ func _layer_for(id: int, meta: Dictionary) -> String:
 		if kind == "spacecraft":
 			return "spacecraft"
 		return "planets" # star / planet / dwarf_planet / small_body
+	# M11: catalog-external default-set members — the backend catalog cannot
+	# classify them (has() false), so the scene's EXTERNAL_LAYERS table does
+	# (Voyager 1: spacecraft, not the backend's planets-layer default).
+	if not _provider.has(id) and EXTERNAL_LAYERS.has(id):
+		return EXTERNAL_LAYERS[id]
 	return _provider.layer_of(id)
 
 ## Build a camera-relative orbit line for `id` as a closed LINE_STRIP.
@@ -655,6 +824,14 @@ func set_time_jd(jd: float) -> void:
 	for id in _orbit_meshes:
 		if _provider.is_geocentric(id):
 			_rebuild_orbit_line(id)
+	# M11: a scrub that jumped at least span/32 days re-validates the
+	# bodies' window coverage right away (out-of-coverage bodies hide +
+	# refetch). Continuous playback is covered by the _process tick instead
+	# (frame-to-frame deltas never reach the jump threshold at sane speeds).
+	if _using_backend and _startup_submitted and absf(_jd - _last_revalidate_jd) >= _revalidate_jump_days():
+		_last_revalidate_ms = Time.get_ticks_msec()
+		_last_revalidate_jd = _jd
+		_revalidate_all()
 
 ## Place the camera at `pos_units` (universe-relative units). M7: camera motion
 ## belongs to the rig — this external-placement hook (opening framing, smoke
@@ -738,19 +915,28 @@ func active_camera() -> Camera3D:
 	return _camera_rig.active_camera() # untyped -> dynamic dispatch
 
 ## Heliocentric state of `id` at the current _jd, in units (f64 math).
-## Position chain (D87): a live backend session (when one exists — the search &
-## add opt-in, D64) answers ONLY where it actually has data — `state_found`
-## (a cached window, map or disk), not mere catalog membership. Catalog bodies
-## with no window anywhere fall through to the scene provider (mock Kepler);
-## catalog-EXTERNAL bodies whose mission window was fetched (spacecraft like
-## MMX, comets) are served by the backend — the whole point of the window row.
-## The old `has(id)` gate conflated the two: it passed for uncached catalog
-## bodies (backend found:false -> zeros, every planet collapsing to the origin
-## once a session existed) and blocked fetched external bodies (their windows
-## cached, yet the mock answered zeros).
+## M11 backend mode (_using_backend — the backend session IS the provider):
+## the backend answers ONLY inside its sampled range (state_found gates on
+## the Rust found flag — D87 plus the M11 range-honesty change: an
+## out-of-range query answers found:false instead of the old edge-clamped
+## interpolation). NO provider fallback: a body without coverage is hidden
+## (_refresh_positions skips it), never interpolated and never mocked —
+## real-data-first means a missing window shows a missing body, not a fake
+## Kepler position. The camera rig's follow pull also goes through here: a
+## hidden body answers ZERO (the rig parks on it until data lands).
+##
+## Mock/hybrid mode (the old D87 chain, kept for the harness pattern): a
+## backend session answers only where it has data, else the scene provider
+## (mock Kepler) — catalog bodies fall through, fetched external bodies are
+## served by the session.
 func _state_units(id: int) -> Vector3:
 	var st: PackedFloat64Array
-	if _backend_provider != null and _backend_provider.state_found(id, _jd):
+	if _using_backend:
+		if _backend_provider != null and _backend_provider.state_found(id, _jd):
+			st = _backend_provider.state_at(id, _jd)
+		else:
+			return Vector3.ZERO
+	elif _backend_provider != null and _backend_provider.state_found(id, _jd):
 		st = _backend_provider.state_at(id, _jd)
 	else:
 		st = _provider.state_at(id, _jd)
@@ -759,9 +945,24 @@ func _state_units(id: int) -> Vector3:
 ## Recompute every body's camera-relative local position at the current _jd,
 ## apply its axial spin, and re-place the labels (they ride the bodies —
 ## M10: they are children of the universe root, positioned in root space).
+##
+## M11 validity gating: in backend mode a body whose data state is not
+## "valid" is SKIPPED entirely — no position math at all (it stays hidden,
+## ⚠ in the sidebar). That also keeps the per-frame state_at disk-rescan
+## off the hot path for every body without a covering window (the PLAN.md
+## open item: invalid bodies never query the backend). A VALID body whose
+## window stopped covering _jd between revalidations (fast playback) is
+## marked stale and hidden RIGHT HERE instead of rendering the zeros the
+## range-honest backend would answer — the refetch goes out immediately.
 func _refresh_positions() -> void:
 	for id in _bodies:
 		var rec: Dictionary = _bodies[id]
+		if _using_backend and String(rec["data_state"]) != "valid":
+			continue # hidden: no position math (M11)
+		if _using_backend and not _backend_provider.state_found(id, _jd):
+			# Coverage lost between revalidations: hide + refetch now.
+			_mark_invalid(id, rec)
+			continue
 		var node: MeshInstance3D = rec["node"]
 		node.position = _state_units(id) - _camera_units
 		# M10 axial spin: one full turn per spin period, around the body's
@@ -821,6 +1022,33 @@ func body_ids() -> Array:
 func has_body(id: int) -> bool:
 	return _bodies.has(id)
 
+## M11: one body's roster record for the object panel's scene list —
+## {id, name, layer, data_state} ({} for an unknown id). data_state drives
+## the sidebar's ⚠ and the focus gate (only "valid" bodies focus).
+func body_info(id: int) -> Dictionary:
+	var rec = _bodies.get(id) # untyped: null for unknown ids is legal here
+	if rec == null:
+		return {}
+	return {
+		"id": id,
+		"name": String(rec["name"]),
+		"layer": String(rec["layer"]),
+		"data_state": String(rec["data_state"]),
+	}
+
+## M11: real-data mode — true when the scene runs on a backend session
+## (auto-selected at startup, or injected): validity gating and automatic
+## fetching are on. The panel words its status lines and the ⚠ indicator
+## against this.
+func is_backend_mode() -> bool:
+	return _using_backend
+
+## M11: the one-line data-source note for the panel's status readout — the
+## mock-fallback note (extension absent at startup) or the aggregated
+## startup-failure report; "" when there is nothing to say.
+func data_note() -> String:
+	return _data_note
+
 ## Layer of a rendered body ("planets" | "moons" | "spacecraft"), or "" when
 ## the id is not rendered.
 func layer_of_body(id: int) -> String:
@@ -835,25 +1063,46 @@ func layer_of_body(id: int) -> String:
 func catalog_entries() -> Array:
 	return _provider.catalog_view()
 
+## M11: ONE visibility verdict per body — the layer toggle, the global
+## label/orbit switches AND the ephemeris data state compose here (and only
+## here; every toggle path funnels through _apply_visibility). A body renders
+## when its layer is on AND its data state allows it: mock mode always allows
+## (the provider answers analytically, every body valid), backend mode only
+## "valid" — the current instant inside the cached window's sampled range.
+## Pending/stale/failed bodies stay hidden (no interpolated position, no
+## mock fallback) and carry the sidebar's ⚠ until data lands.
+func _data_state_allows(rec: Dictionary) -> bool:
+	if not _using_backend:
+		return true
+	return String(rec["data_state"]) == "valid"
+
+func _apply_visibility(id: int) -> void:
+	var rec = _bodies.get(id) # untyped: null for unknown ids is legal here
+	if rec == null:
+		return
+	var show := bool(_layer_visible.get(String(rec["layer"]), true)) and _data_state_allows(rec)
+	var node: MeshInstance3D = rec["node"]
+	var label: Label3D = rec["label"]
+	node.visible = show
+	label.visible = show and _labels_visible
+	if _orbit_nodes.has(id):
+		var orbit: MeshInstance3D = _orbit_nodes[id]
+		orbit.visible = show and _orbits_visible
+
 ## Layer visibility toggle (D67: planets default-on; moons; spacecraft).
 ## Hides/shows the bodies of that layer AND their orbit lines; bodies added
 ## later honour the state at build time (see _add_body). M10: labels and
 ## orbit lines compose the layer state with the GLOBAL display switches
 ## (ui_display_panel.gd) — a hidden layer hides them regardless, and a
 ## globally-hidden label/orbit stays hidden when its layer is toggled back.
+## M11: the composition lives in _apply_visibility (data state included).
 func set_layer_visible(layer: String, on: bool) -> void:
 	_layer_visible[layer] = on
 	for id in _bodies:
 		var rec: Dictionary = _bodies[id]
 		if String(rec["layer"]) != layer:
 			continue
-		var node: MeshInstance3D = rec["node"]
-		var label: Label3D = rec["label"]
-		node.visible = on
-		label.visible = on and _labels_visible
-		if _orbit_nodes.has(id):
-			var orbit: MeshInstance3D = _orbit_nodes[id]
-			orbit.visible = on and _orbits_visible
+		_apply_visibility(id)
 
 # --- M10 display options (driven by ui_display_panel.gd) -----------------------
 
@@ -870,24 +1119,19 @@ func set_size_multiplier(m: float) -> void:
 		_apply_radius(rec, _radius_units_km(float(rec["radius_km"])))
 	_place_labels()
 
-## Global label visibility (composed with the per-layer state above).
+## Global label visibility (composed with the per-layer state + the M11 data
+## state in _apply_visibility).
 func set_labels_visible(on: bool) -> void:
 	_labels_visible = on
 	for id in _bodies:
-		var rec: Dictionary = _bodies[id]
-		var label: Label3D = rec["label"]
-		label.visible = on and bool(_layer_visible.get(String(rec["layer"]), true))
+		_apply_visibility(id)
 
-## Global orbit-line visibility (composed with the per-layer state above).
+## Global orbit-line visibility (same composition; every orbit id is a
+## rendered body, so the roster loop covers exactly the orbit set).
 func set_orbits_visible(on: bool) -> void:
 	_orbits_visible = on
-	for id in _orbit_nodes:
-		var orbit: MeshInstance3D = _orbit_nodes[id]
-		var rec = _bodies.get(id) # every orbit id is a rendered body
-		var layer: String = ""
-		if rec != null:
-			layer = String(rec["layer"])
-		orbit.visible = on and bool(_layer_visible.get(layer, true))
+	for id in _bodies:
+		_apply_visibility(id)
 
 ## Refresh an already-rendered body from an OBJ_DATA settle (M10 — the
 ## add/update split the object panel drives): mesh radius from the fresh
@@ -912,18 +1156,69 @@ func update_body_from_meta(id: int, meta: Dictionary) -> bool:
 ## radius_km, color: {r,g,b}} from the backend session; visuals come from the
 ## meta, position from the provider chain (_state_units). False when the id
 ## is already rendered (the panel reports "already added").
+## M11: in backend mode the body's trajectory window is fetched AUTOMATICALLY
+## (the panel's mission-window row is gone — fetching is fully automatic):
+## the body starts hidden (pending) and lands — with the panel's camera focus
+## on user-added ids (decision 4) — when the window settles.
 func add_body_from_meta(id: int, meta: Dictionary) -> bool:
 	if _bodies.has(id):
 		return false
 	_add_body(id, meta)
+	if _using_backend:
+		var rec: Dictionary = _bodies[id]
+		_submit_window_for(id, rec) # policy cell at the current speed
 	return true
 
-## Lazily create the backend ephemeris session (M8 opt-in, D49/D64: the scene
-## defaults to the mock provider; constructing SolvisBackend spawns the Horizons
-## worker, so this ONLY runs when the user adds an object via search & add).
-## Returns the session, or null when the GDExtension is not registered — the
-## panel then reports "backend unavailable" instead of crashing (D57 load
-## discipline: runtime load() behind the ClassDB guard, never a preload).
+## M11: remove a body from the scene — frees its node + label (and orbit
+## mesh/node when it has one), drops its pending-job tracking and name
+## override, and emits body_removed (the panel's scene list rebuilds). The
+## backend's cached windows stay put (re-adding is cheap — map/disk dedupe).
+## Settles that arrive for a removed id are DROPPED by the drain (no
+## mission_finished, no status churn). When the camera was tracking the
+## removed body, the rig's follow is released (parked at the current
+## position — snap_camera_to clears follow_id).
+func remove_body(id: int) -> bool:
+	var rec = _bodies.get(id) # untyped: null for unknown ids is legal here
+	if rec == null:
+		return false
+	var node: MeshInstance3D = rec["node"]
+	var label: Label3D = rec["label"]
+	_universe_root.remove_child(node)
+	_universe_root.remove_child(label)
+	node.free()
+	label.free()
+	if _orbit_nodes.has(id):
+		var orbit: MeshInstance3D = _orbit_nodes[id]
+		_universe_root.remove_child(orbit)
+		orbit.free() # the mesh resource drops with the last GDScript ref
+		_orbit_meshes.erase(id)
+		_orbit_nodes.erase(id)
+	var was_tracked := _pending_fetches.has(id)
+	_pending_fetches.erase(id)
+	_pending_objdata.erase(id)
+	_name_overrides.erase(id)
+	_bodies.erase(id)
+	if was_tracked:
+		# The in-flight count changed: the panel's progress bar follows
+		# fetch_progress (M9/D77).
+		fetch_progress.emit(_pending_fetches.size())
+	if _camera_rig.follow_id == id:
+		# The rig was tracking this body: release the follow, parking the
+		# camera where it is (the announcement's position guard keeps the
+		# frame stable — same position => no camera_moved).
+		_camera_rig.snap_camera_to(_camera_rig.active_camera().position)
+	body_removed.emit(id)
+	return true
+
+## Lazily create the backend ephemeris session. M11: in backend mode the
+## scene provider IS the session (resolved at startup), so this returns it
+## unchanged; in mock mode it is the search & add opt-in point — constructing
+## SolvisBackend spawns the Horizons worker, so it ONLY runs when the user
+## adds an object via search & add (never at startup, never for an injected
+## harness provider). Returns the session, or null when the GDExtension is
+## not registered — the panel then reports "backend unavailable" instead of
+## crashing (D57 load discipline: runtime load() behind the ClassDB guard,
+## never a preload).
 func ensure_backend_provider():
 	if _backend_provider != null:
 		return _backend_provider
@@ -1006,6 +1301,204 @@ func request_horizons_catalog() -> int:
 func pending_horizons_catalog() -> int:
 	return 1 if _pending_mb else 0
 
+# --- M11 automatic window fetching (real-data-first) ---------------------------
+
+## The step class the window policy knows ("planet" | "moon" | "spacecraft"),
+## derived from the body's recorded layer.
+func _step_class_of(rec: Dictionary) -> String:
+	var layer := String(rec["layer"])
+	if layer == "moons":
+		return "moon"
+	if layer == "spacecraft":
+		return "spacecraft"
+	return "planet"
+
+## The current tier's span / 32 — the set_time_jd scrub-trigger threshold
+## (0 in mock mode: no revalidation there at all).
+func _revalidate_jump_days() -> float:
+	if not _using_backend:
+		return 0.0
+	# Explicit type: WindowPolicyScript is a Script-typed const — its static
+	# calls land as Variant in this build (`:=` cannot infer, §4 quirk).
+	var tier: int = WindowPolicyScript.tier_for(float(_time_controller.speed()))
+	return WindowPolicyScript.span_days(tier) / 32.0
+
+## Move a body's data state and apply the composed visibility (M11: only
+## "valid" bodies render in backend mode). Emits body_data_state_changed on
+## an actual change — the panel's scene list updates the item's ⚠ in place.
+func _set_data_state(id: int, rec: Dictionary, state: String) -> void:
+	if String(rec["data_state"]) == state:
+		return
+	rec["data_state"] = state
+	_apply_visibility(id)
+	body_data_state_changed.emit(id, state)
+
+## Coverage lost mid-flight (the window stopped covering _jd between
+## revalidations — fast playback): hide the body NOW and submit the current
+## cell's refetch immediately (the tick would catch it within 250 ms; this
+## is one frame).
+func _mark_invalid(id: int, rec: Dictionary) -> void:
+	_set_data_state(id, rec, "stale")
+	if not _pending_fetches.has(id):
+		_submit_window_for(id, rec)
+
+## Submit the policy window for `id` at the CURRENT speed: bounds + STEP_SIZE
+## come from window_policy.gd's grid-aligned cell (deterministic CacheKey —
+## map/disk dedupe makes revisits network-free). The job joins the drain;
+## the body's data state mirrors its CURRENT answerability: pending (no
+## window yet) / stale (a window exists but no longer covers _jd) / valid
+## (a refinement — the cached window still covers, the body stays visible
+## while the finer window flies). Callers gate on _pending_fetches (no
+## duplicate submits while one is in flight). Returns the jobs enqueued.
+func _submit_window_for(id: int, rec: Dictionary) -> int:
+	if _backend_provider == null:
+		return 0
+	var speed: float = _time_controller.speed()
+	var cell: Dictionary = WindowPolicyScript.window_for(_jd, speed, _step_class_of(rec))
+	var w: Dictionary = _backend_provider.window(id)
+	# The state mirrors what the body can actually answer RIGHT NOW: no
+	# window -> pending (hidden); a window whose range passed -> stale
+	# (hidden); a window that still covers _jd -> valid (a refinement
+	# submit must NOT hide the body — the cached data is real and in range
+	# while the finer window flies; _revalidate_body's doc pins this).
+	var state := "pending"
+	if bool(w["found"]):
+		state = "stale" if not WindowPolicyScript.covers(float(w["start_jd"]), float(w["stop_jd"]), _jd) else "valid"
+	var n: int = _backend_provider.request_window([id], float(cell["t0"]), float(cell["t1"]), String(cell["step"]))
+	if n > 0:
+		_pending_fetches.append(id)
+		_set_data_state(id, rec, state)
+		fetch_progress.emit(_pending_fetches.size())
+	return n
+
+## One body's coverage re-evaluation (the sweep behind _revalidate_all):
+##   - a job in flight settles on its own — skip;
+##   - "failed": retry ONLY when the cell or the tier moved (never a
+##     resubmit loop — the plan's "retry on next time/speed change"), and
+##     at most once per REVALIDATE_STORM_MS (offline-at-max-speed guard);
+##   - otherwise: no window -> pending + submit; window that no longer
+##     covers _jd -> stale + submit; window that covers _jd but is coarser
+##     than the current tier's span/step (a speed DROPPED from a fast tier)
+##     -> stay valid (the data is real and in range) + submit the refinement.
+func _revalidate_body(id: int, rec: Dictionary) -> void:
+	if _pending_fetches.has(id):
+		return # in flight — its settle re-evaluates
+	var speed: float = _time_controller.speed()
+	# Explicit types: WindowPolicyScript is Script-typed (Variant returns in
+	# this build — §4 quirk), _time_controller is untyped.
+	var tier: int = WindowPolicyScript.tier_for(speed)
+	var cls := _step_class_of(rec)
+	var cell: Dictionary = WindowPolicyScript.window_for(_jd, speed, cls)
+	if String(rec["data_state"]) == "failed":
+		if float(cell["t0"]) == float(rec["failed_cell"]) and int(tier) == int(rec["failed_tier"]):
+			return # same cell, same tier — the failure stands until one moves
+		if Time.get_ticks_msec() - int(rec["failed_ms"]) < REVALIDATE_STORM_MS:
+			return # storm guard: one retry per second of wall clock at most
+		_submit_window_for(id, rec)
+		return
+	var w: Dictionary = _backend_provider.window(id)
+	if not bool(w["found"]):
+		_set_data_state(id, rec, "pending") # no window at all (yet)
+		_submit_window_for(id, rec)
+		return
+	var lo: float = float(w["start_jd"])
+	var hi: float = float(w["stop_jd"])
+	if not WindowPolicyScript.covers(lo, hi, _jd):
+		_set_data_state(id, rec, "stale") # coverage lost — hidden until it lands
+		_submit_window_for(id, rec)
+		return
+	# Covers _jd: good unless the tier moved (span/step now demand finer data).
+	if (hi - lo) >= WindowPolicyScript.span_days(tier) * 0.9 and WindowPolicyScript.step_ok(w, tier, cls):
+		return # the cached window serves the current speed
+	_submit_window_for(id, rec) # refinement at the new tier's cadence
+
+## The throttled sweep: every rendered body's window vs. the CURRENT speed
+## tier and instant. Gated on _startup_submitted (the _ready clock jump must
+## not fire per-body submits before the grouped startup batch goes out) and
+## on backend mode (mock mode: every body is valid, nothing to check).
+func _revalidate_all() -> void:
+	if not _using_backend or _backend_provider == null or not _startup_submitted:
+		return
+	for id in _bodies:
+		var rec: Dictionary = _bodies[id]
+		_revalidate_body(id, rec)
+
+## M11: the speed change handler (time_controller.speed_changed) — a speed
+## change can move the tier (span/step per body): re-evaluate every body
+## right away instead of waiting for the tick.
+func _on_speed_changed(_mult: float) -> void:
+	_last_revalidate_ms = Time.get_ticks_msec()
+	_last_revalidate_jd = _jd
+	_revalidate_all()
+
+## M11 startup (backend mode only): submit the default set's trajectory
+## windows — grouped per STEP_SIZE class, because request_window shares one
+## bounds + step per call (D30 wire shape) — plus the MB-listing warm-up
+## (D85, disk-first) that resolves the names of catalog-external members
+## (Voyager 1's "ID -31" placeholder, D87). Runs after the clock is set
+## (jump_to_now: cells against NOW) and after the panels listen, so the
+## indeterminate progress bar shows while the batch flies. Bodies become
+## visible as their windows land; NO camera auto-focus on background
+## landings (decision 4 — the panel focuses only user-added ids).
+func _begin_startup_fetch() -> void:
+	var speed: float = _time_controller.speed()
+	var groups := {} # step class -> ids (sorted keys: deterministic submit order)
+	for id in DEFAULT_BODY_IDS:
+		var rec = _bodies.get(id)
+		if rec == null:
+			continue # not rendered (defensive — the build added them all)
+		var cls := _step_class_of(rec)
+		if not groups.has(cls):
+			groups[cls] = []
+		groups[cls].append(id)
+	var keys := groups.keys()
+	keys.sort() # alphabetical: moon, planets, spacecraft — fixed order
+	for cls in keys:
+		var ids: Array = groups[cls]
+		var cell: Dictionary = WindowPolicyScript.window_for(_jd, speed, String(cls))
+		var n: int = _backend_provider.request_window(ids, float(cell["t0"]), float(cell["t1"]), String(cell["step"]))
+		if n > 0:
+			for id in ids:
+				var rec: Dictionary = _bodies[id]
+				_pending_fetches.append(id)
+				_startup_ids.append(id) # batch membership: the settle-side
+				# accounting counts ONLY these ids (refetch settles landing
+				# mid-batch must not skew the failure note's trigger)
+				_set_data_state(id, rec, "pending")
+			fetch_progress.emit(_pending_fetches.size())
+	# D85 warm-up: the MB listing (disk-first, offline-safe) resolves the
+	# catalog-external names when it settles (_apply_listing_names below).
+	request_horizons_catalog()
+	_startup_submitted = true
+
+## M11 name resolution from a settled MB listing (D87): every rendered body
+## whose display name is still the provider's "ID %d" placeholder takes the
+## listing's row name (Voyager 1 at startup). The record, the label and the
+## node name all follow (_set_body_name); the panel's scene list rebuilds on
+## its own horizons_catalog_settled connection.
+func _apply_listing_names(entries: Array) -> void:
+	for id in _bodies:
+		var rec: Dictionary = _bodies[id]
+		if String(rec["name"]) != "ID %d" % id:
+			continue # already resolved (catalog name or meta)
+		for e in entries:
+			var d: Dictionary = e
+			if int(d["id"]) == id:
+				_set_body_name(id, rec, String(d["name"]))
+				break
+
+## Rename a rendered body everywhere: record, label text, node name, and the
+## override map (so later _body_name calls — rebuilds, harness reads — agree).
+func _set_body_name(id: int, rec: Dictionary, name: String) -> void:
+	if name == "":
+		return
+	_name_overrides[id] = name
+	rec["name"] = name
+	var node: MeshInstance3D = rec["node"]
+	var label: Label3D = rec["label"]
+	node.name = name
+	label.text = name
+
 ## Drain finished fetch jobs every frame (main thread only, D30 — the worker's
 ## Gd<T> is !Send, results cross threads through the shared window map; there
 ## are no signals). Idle cost is one null/empty check per frame. M9: the
@@ -1024,13 +1517,30 @@ func pending_horizons_catalog() -> int:
 ## bar tracks mission windows only); a landed window re-bakes the body's
 ## orbit line from the window's native-cadence samples when it has one (see
 ## _orbit_points).
+##
+## M11 settle routing (backend mode): a window settle re-evaluates the
+## body's data state from the landed window's coverage BEFORE announcing
+## (covers _jd -> valid; edge passed mid-flight -> stale; failure -> failed
+## with cell/tier retry bookkeeping); settles for bodies REMOVED mid-flight
+## are dropped (no mission_finished, no status churn); an MB settle resolves
+## the "ID %d" name placeholders first (_apply_listing_names); an OBJ_DATA
+## settle with a reported name renames an already-rendered body. The
+## startup batch's aggregate failure note fires exactly once, when its last
+## job drains. The revalidation TICK runs before the drain's idle short-
+## cut — it must sweep even when the job queue is empty (scrub-overs and
+## tier drift are caught there, not by events).
 func _process(_delta: float) -> void:
+	if _using_backend and _startup_submitted:
+		var now_ms: int = Time.get_ticks_msec()
+		if now_ms - _last_revalidate_ms >= REVALIDATE_MS:
+			_last_revalidate_ms = now_ms
+			_last_revalidate_jd = _jd
+			_revalidate_all()
 	if _backend_provider == null or (_pending_fetches.is_empty() and _pending_objdata.is_empty() and not _pending_mb):
 		return
 	var results: Array = _backend_provider.poll_ready()
 	if results.is_empty():
 		return
-	var saw_window := false
 	for r in results:
 		var id: int = int(r["id"])
 		var ok: bool = bool(r["ok"])
@@ -1046,6 +1556,10 @@ func _process(_delta: float) -> void:
 			var entries: Array = []
 			if ok:
 				entries = r["entries"]
+			if ok and not entries.is_empty():
+				# M11/D87: resolve the "ID %d" placeholders (Voyager 1)
+				# before the panel sees the settle.
+				_apply_listing_names(entries)
 			horizons_catalog_settled.emit(ok, msg, entries)
 			continue
 		if kind == "objdata":
@@ -1058,6 +1572,13 @@ func _process(_delta: float) -> void:
 				"axial_tilt_deg": r.get("axial_tilt_deg"),
 				"spin_period_hr": r.get("spin_period_hr"),
 			}
+			# M11/D87: a reported name overrides the "ID %d" placeholder on
+			# an already-rendered body (the panel's add path carries the
+			# name through meta; this keeps the scene's label in sync for
+			# the update path).
+			var body_rec = _bodies.get(id)
+			if ok and String(meta["name"]) != "" and body_rec != null:
+				_set_body_name(id, body_rec, String(meta["name"]))
 			physical_data_settled.emit(id, ok, msg, meta)
 			continue
 		if _pending_objdata.has(id):
@@ -1067,14 +1588,54 @@ func _process(_delta: float) -> void:
 			physical_data_settled.emit(id, false, msg, {})
 			continue
 		_pending_fetches.erase(id) # no-op when the id is not tracked
+		# M11 startup accounting: only the batch's OWN ids count — a
+		# refetch settle landing mid-batch must not skew the trigger. The
+		# aggregate failure note fires exactly once, when the batch's last
+		# job drains.
+		if _startup_submitted and _startup_ids.has(id):
+			_startup_ids.erase(id)
+			if not ok:
+				_startup_failed += 1
+			if _startup_ids.is_empty() and _startup_failed > 0:
+				_data_note = "%d of the default bodies could not fetch trajectory data — they stay hidden (⚠) until their data lands." % _startup_failed
+				data_status.emit(_data_note)
+		# M11/D77: the progress line fires BEFORE the landing announcement
+		# (mission_finished below) — the panel's landing status must be the
+		# last word of a drain round, not stomped by a trailing "N in flight"
+		# refresh (m9's 3 submits + 3 drains emission pin holds: one emit per
+		# window settle, same count; OBJ_DATA/MB settles never reach here).
+		fetch_progress.emit(_pending_fetches.size())
+		if not has_body(id):
+			# Removed while the job was in flight (M11): drop the settle —
+			# no mission_finished, no orbit re-bake, no status churn.
+			continue
+		var rec: Dictionary = _bodies[id]
+		if _using_backend:
+			if ok:
+				# Re-evaluate validity from the landed window's coverage
+				# before announcing: a window that stopped covering _jd
+				# during the flight (fast playback) keeps the body hidden.
+				var w: Dictionary = _backend_provider.window(id)
+				var state := "stale"
+				if bool(w["found"]) and WindowPolicyScript.covers(float(w["start_jd"]), float(w["stop_jd"]), _jd):
+					state = "valid"
+				_set_data_state(id, rec, state)
+			else:
+				# Failure bookkeeping: the retry gate compares the CURRENT
+				# cell + tier against these (see _revalidate_body) — a
+				# failed body retried only when time or speed moved on.
+				var speed: float = _time_controller.speed()
+				# Explicit type: WindowPolicyScript is Script-typed — its
+				# statics land as Variant in this build (§4 quirk).
+				var tier: int = WindowPolicyScript.tier_for(speed)
+				var cell: Dictionary = WindowPolicyScript.window_for(_jd, speed, _step_class_of(rec))
+				rec["failed_cell"] = float(cell["t0"])
+				rec["failed_tier"] = tier
+				rec["failed_ms"] = Time.get_ticks_msec()
+				_set_data_state(id, rec, "failed")
 		mission_finished.emit(id, ok, msg, src)
 		# M10: a landed window re-bakes the orbit line from the window's OWN
 		# native-cadence samples (open polyline over the fetched span) when
 		# this body has one.
 		if ok and _orbit_nodes.has(id):
 			_rebuild_orbit_line(id)
-		saw_window = true
-	# fetch_progress tracks the mission-window count ONLY (M9/D77): OBJ_DATA
-	# settles never emit it — the m9 gate pins exactly 3 submits + 3 drains.
-	if saw_window:
-		fetch_progress.emit(_pending_fetches.size())
