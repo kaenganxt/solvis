@@ -30,11 +30,11 @@ use std::sync::{Arc, Mutex, MutexGuard};
 
 use solvis_core::catalog::BodyId;
 use solvis_core::cache::DiskCache;
-use solvis_core::horizons::{HorizonsClient, HorizonsRequest};
+use solvis_core::horizons::{HorizonsClient, HorizonsRequest, availability_bound_of, AVAILABILITY_MARGIN_SECS};
 use solvis_core::mbcatalog::{load_mb_catalog, parse_mb_catalog, store_mb_catalog, MbEntry};
 use solvis_core::model::{CacheKey, EphemerisWindow};
 use solvis_core::objdata::{target_matches, BodyMeta};
-use solvis_core::time::JulianDate;
+use solvis_core::time::{JulianDate, SECS_PER_DAY};
 
 /// One job enqueued from the main thread.
 pub enum Job {
@@ -323,7 +323,73 @@ fn process_window(
             lock(windows).insert(id, w.clone());
             JobEvent::Ready { id, source: WindowSource::Fetch }
         }
-        Err(e) => JobEvent::Failed { id, message: format!("Horizons fetch failed: {e}") },
+        Err(e) => {
+            // D100: the API refuses the WHOLE window when START_TIME
+            // precedes the target's ephemeris availability — a grid cell
+            // (window_policy.gd) that reaches back past a just-launched
+            // spacecraft lands exactly here (user report 2026-12-31: MMX
+            // −239 at 2026-10-20, one day after the 2026-10-19 launch,
+            // the 14-day cell starting Oct 10). The refusal states the
+            // bound ("No ephemeris for target … prior to …"). Clamp the
+            // start to it (+ margin) and retry ONCE — disk-checked first,
+            // so a revisit of the same cell stays network-free. A clamp
+            // that cannot help (the whole window precedes availability)
+            // falls through to the failure report, whose message now
+            // carries the API's own reason.
+            //
+            // The clamp candidate: (request, cache key) for the window
+            // starting at bound + margin — `None` when no bound is
+            // stated, the clamped start would leave an empty window, or
+            // a bound JD will not format (NaN/inf — unreachable from a
+            // parsed date, kept honest anyway).
+            let clamp = availability_bound_of(&e).and_then(|bound| {
+                let clamped = bound + AVAILABILITY_MARGIN_SECS / SECS_PER_DAY;
+                if clamped >= stop_jd {
+                    return None; // the whole window precedes availability
+                }
+                let start2 = JulianDate(clamped).to_horizons_dt()?;
+                // The first `req` owns `stop` — recompute the identical
+                // wire string for the rebuilt request.
+                let stop2 = JulianDate(stop_jd).to_horizons_dt()?;
+                let req2 = HorizonsRequest::new(id.to_string(), center)
+                    .window(start2, stop2)
+                    .step_size(step)
+                    .as_vectors();
+                CacheKey::from_request(&req2).ok().map(|key2| (req2, key2))
+            });
+            if let Some((req2, key2)) = clamp {
+                // Disk first: a previous session may already have cached
+                // this exact clamped window — serve it offline (bounded
+                // revisits, D36).
+                if let Some(cache) = &ctx.cache {
+                    if let Some(w) = cache.load(&key2) {
+                        lock(windows).insert(id, w.clone());
+                        return JobEvent::Ready { id, source: WindowSource::Disk };
+                    }
+                }
+                // Fresh fetch of the clamped window (rt/client are in
+                // scope — the availability check above passed).
+                match rt.block_on(client.fetch_vectors(&req2)) {
+                    Ok(recs) => {
+                        let w = EphemerisWindow::new(key2, recs);
+                        // Best-effort persist (same policy as the plain
+                        // fetch path).
+                        if let Some(cache) = &ctx.cache {
+                            let _ = cache.store(&w.key, &w);
+                        }
+                        lock(windows).insert(id, w.clone());
+                        return JobEvent::Ready { id, source: WindowSource::Fetch };
+                    }
+                    Err(e2) => {
+                        return JobEvent::Failed {
+                            id,
+                            message: format!("Horizons fetch failed (clamped to the availability bound): {e2}"),
+                        };
+                    }
+                }
+            }
+            JobEvent::Failed { id, message: format!("Horizons fetch failed: {e}") }
+        }
     }
 }
 

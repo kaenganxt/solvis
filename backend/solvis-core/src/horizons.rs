@@ -345,8 +345,19 @@ impl HorizonsClient {
 
     /// Run a vectors request and parse the `$$SSS` block into records.
     pub async fn fetch_vectors(&self, req: &HorizonsRequest) -> Result<Vec<EphemerisRecord>, EphemerisError> {
-        let text = self.fetch_result(req).await?;
-        parse_vectors_csv(&text)
+        let text = self.fetch(req).await?;
+        let result = extract_result(&text)?;
+        match parse_vectors_csv(&result) {
+            Ok(recs) => Ok(recs),
+            // D100: the API PAIRS a block-less `result` with its `error`
+            // field when it refuses the window (e.g. START_TIME before the
+            // target's ephemeris availability — "No ephemeris for target
+            // … prior to …"). Ride the envelope's reason into the error so
+            // callers surface it in the failure message and the worker can
+            // clamp-retry against the stated bound.
+            Err(EphemerisError::NoDataBlock { .. }) => Err(EphemerisError::NoDataBlock { api_error: envelope_error(&text) }),
+            Err(other) => Err(other),
+        }
     }
 
     /// Run an `OBJ_DATA` request and parse the narrative into [`BodyMeta`].
@@ -386,7 +397,127 @@ pub fn extract_result(text: &str) -> Result<String, EphemerisError> {
         .get("result")
         .and_then(serde_json::Value::as_str)
         .map(str::to_string)
-        .ok_or(EphemerisError::MissingResult)
+        .ok_or_else(|| EphemerisError::MissingResult { api_error: envelope_error(text) })
+}
+
+/// The `error` field of a Horizons JSON envelope, when present.
+///
+/// The API can PAIR an error with a `result` narrative: a VECTORS window
+/// whose `START_TIME` precedes the target's ephemeris availability is
+/// refused WHOLESALE (D100 — docs/horizons-api.md finding 13):
+/// `error: "No ephemeris for target … prior to …"` + the body's narrative
+/// in `result`, no `$$SOE` block. Callers surface the text in failure
+/// messages ([`EphemerisError::NoDataBlock`] / [`EphemerisError::MissingResult`])
+/// and the worker clamp-retries against the bound stated in it.
+///
+/// Pure function (serde_json only) — available in every build, including WASM.
+pub fn envelope_error(text: &str) -> Option<String> {
+    let value: serde_json::Value = serde_json::from_str(text).ok()?;
+    value
+        .get("error")
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_string)
+}
+
+/// Safety margin (seconds) added to a parsed availability bound when the
+/// worker clamps a refused window's start: the wire format is whole
+/// seconds (`to_horizons_dt` rounds) while the bound itself carries
+/// sub-second precision ("…19:42:09.1824 TDB"), so a clamped start must
+/// never round back below the bound. 60 s keeps the retry comfortably
+/// inside the API's own accepted window (a start one minute past the
+/// bound was verified live against MMX −239 on 2026-12-31).
+pub const AVAILABILITY_MARGIN_SECS: f64 = 60.0;
+
+/// The availability bound stated in a Horizons "no ephemeris" refusal, as
+/// a Julian Date (UT).
+///
+/// The live phrasing (verified 2026-12-31 against MMX −239, whose cell
+/// window started before the 2026-10-19 launch):
+/// `No ephemeris for target "MMX (spacecraft)" prior to A.D. 2026-OCT-19
+/// 19:42:09.1824 TDB` — the window's `START_TIME` precedes the target's
+/// ephemeris availability and the API refuses the WHOLE window (it does
+/// NOT serve the post-bound part).
+///
+/// Hand-rolled, no regex (D4): locate "prior to", skip the optional
+/// `A.D. `/`B.C. ` era tag, then `YYYY-MON-DD` (three-letter month names,
+/// case-insensitive) plus an optional `HH:MM:SS[.frac]` time-of-day (the
+/// sub-second fraction is dropped — meaningless on a whole-second wire,
+/// and [`AVAILABILITY_MARGIN_SECS`] covers the rounding). Anything else
+/// — a different phrasing, a garbage month, trailing junk — answers
+/// `None`: an unparseable refusal must surface the API's text, never
+/// clamp against a guessed bound.
+pub fn availability_bound(err: &str) -> Option<f64> {
+    let at = err.find("prior to")? + "prior to".len();
+    let mut rest = err[at..].trim_start();
+    let mut bc = false;
+    if let Some(tag) = rest.strip_prefix("A.D.") {
+        rest = tag.trim_start();
+    } else if let Some(tag) = rest.strip_prefix("B.C.") {
+        bc = true;
+        rest = tag.trim_start();
+    }
+    let mut toks = rest.split_whitespace();
+    let date = toks.next()?;
+    let mut parts = date.split('-');
+    let mut year: i64 = parts.next()?.parse().ok()?;
+    let month = month_code(parts.next()?)?;
+    let day: i64 = parts.next()?.parse().ok()?;
+    if parts.next().is_some() {
+        return None; // trailing junk inside the date token
+    }
+    // Optional " HH:MM:SS[.frac]" time-of-day; the fraction is dropped
+    // (whole-second wire; the margin covers the rounding).
+    let mut secs_of_day = 0.0;
+    if let Some(t) = toks.next() {
+        let head = t.split('.').next().unwrap_or(t);
+        let mut tp = head.split(':');
+        let h: f64 = tp.next()?.parse().ok()?;
+        let mi: f64 = tp.next()?.parse().ok()?;
+        let s: f64 = tp.next()?.parse().ok()?;
+        if tp.next().is_some() || !(0.0..24.0).contains(&h) || !(0.0..60.0).contains(&mi) || !(0.0..60.0).contains(&s) {
+            return None;
+        }
+        secs_of_day = h * 3600.0 + mi * 60.0 + s;
+    }
+    if bc {
+        year = -year; // astronomical year numbering (unreachable in practice)
+    }
+    Some(
+        crate::time::JD_UNIX_EPOCH
+            + crate::time::days_from_civil(year, month, day) as f64
+            + secs_of_day / crate::time::SECS_PER_DAY,
+    )
+}
+
+/// The API's three-letter month names (case-insensitive) -> month number.
+fn month_code(s: &str) -> Option<i64> {
+    match s.to_ascii_uppercase().as_str() {
+        "JAN" => Some(1),
+        "FEB" => Some(2),
+        "MAR" => Some(3),
+        "APR" => Some(4),
+        "MAY" => Some(5),
+        "JUN" => Some(6),
+        "JUL" => Some(7),
+        "AUG" => Some(8),
+        "SEP" => Some(9),
+        "OCT" => Some(10),
+        "NOV" => Some(11),
+        "DEC" => Some(12),
+        _ => None,
+    }
+}
+
+/// The availability bound of a REFUSED window fetch, as a JD: the bound
+/// stated in a [`EphemerisError::NoDataBlock`]'s API text ("… prior to
+/// A.D. 2026-OCT-19 …"). `None` for every other failure — or a phrasing
+/// [`availability_bound`] does not know — so callers just surface the
+/// message and never clamp against a guessed bound (D100).
+pub fn availability_bound_of(err: &EphemerisError) -> Option<f64> {
+    match err {
+        EphemerisError::NoDataBlock { api_error: Some(s) } => availability_bound(s),
+        _ => None,
+    }
 }
 
 #[cfg(feature = "net")]
@@ -399,6 +530,7 @@ impl Default for HorizonsClient {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::time::JulianDate;
 
     #[test]
     fn query_contains_core_params() {
@@ -437,8 +569,63 @@ mod tests {
 
     #[test]
     fn extract_result_reports_missing_result() {
-        assert!(matches!(extract_result("{\"message\":\"bad id\"}"), Err(crate::ephemeris::EphemerisError::MissingResult)));
+        assert!(matches!(extract_result("{\"message\":\"bad id\"}"), Err(crate::ephemeris::EphemerisError::MissingResult { .. })));
         assert!(matches!(extract_result("not json"), Err(crate::ephemeris::EphemerisError::Json(_))));
+    }
+
+    // --- D100: the refusal envelope's reason + availability bound --------
+
+    #[test]
+    fn envelope_error_extracts_the_api_reason() {
+        // The live MMX refusal shape (2026-12-31): error AND result paired.
+        let e = envelope_error("{\"error\":\"No ephemeris for target \\\"MMX (spacecraft)\\\" prior to A.D. 2026-OCT-19 19:42:09.1824 TDB\",\"result\":\"narrative\"}").unwrap();
+        assert!(e.contains("prior to A.D. 2026-OCT-19"));
+        // A plain success envelope carries no error.
+        assert_eq!(envelope_error("{\"signature\":\"x\",\"result\":\"y\"}"), None);
+        // Not JSON -> None (the Json error path owns that case).
+        assert_eq!(envelope_error("not json"), None);
+    }
+
+    #[test]
+    fn missing_result_carries_the_envelope_reason() {
+        // An error-only envelope (unknown id shape): the reason rides along.
+        let Err(crate::ephemeris::EphemerisError::MissingResult { api_error }) =
+            extract_result("{\"error\":\"No ephemeris for target \\\"FOO\\\"\",\"result\":null}")
+        else { panic!("expected MissingResult") };
+        assert!(api_error.unwrap().contains("No ephemeris for target"));
+    }
+
+    #[test]
+    fn availability_bound_parses_the_live_mmx_refusal() {
+        // The exact envelope error from the live API (2026-12-31, MMX -239,
+        // window starting 2026-10-10 — before the 2026-10-19 19:42 launch).
+        let err = "No ephemeris for target \"MMX (spacecraft)\" prior to A.D. 2026-OCT-19 19:42:09.1824 TDB";
+        let jd = availability_bound(err).unwrap();
+        // 2026-10-19 19:42:09 UT = JD 2461333.3209375 (the .1824 fraction
+        // is dropped — whole-second wire, margin covers the rounding).
+        assert!((jd - 2461333.3209375).abs() < 1e-6);
+        // The clamped start (bound + margin, JD days) lands after the
+        // bound and on the whole-second wire: 19:43:09.
+        let clamped = JulianDate(jd + AVAILABILITY_MARGIN_SECS / crate::time::SECS_PER_DAY);
+        assert_eq!(clamped.to_horizons_dt().unwrap(), "2026-10-19T19:43:09");
+    }
+
+    #[test]
+    fn availability_bound_rejects_junk() {
+        // Date-only (no time-of-day) -> UT midnight.
+        assert!((availability_bound("no data prior to A.D. 2026-OCT-19").unwrap() - 2461332.5).abs() < 1e-9);
+        // Lowercase month names are accepted; garbage months are not.
+        assert!(availability_bound("prior to A.D. 2026-Oct-19 12:00:00 TDB").is_some());
+        assert_eq!(availability_bound("prior to A.D. 2026-FOO-19 12:00:00"), None);
+        // No marker / trailing junk in the date token -> None (never clamp
+        // against a guessed bound).
+        assert_eq!(availability_bound("No ephemeris for target MMX"), None);
+        assert_eq!(availability_bound("prior to A.D. 2026-OCT-19x 12:00:00"), None);
+        // Out-of-range time -> None.
+        assert_eq!(availability_bound("prior to A.D. 2026-OCT-19 25:00:00"), None);
+        // The error-level matcher: only NoDataBlock carries a bound.
+        assert_eq!(availability_bound_of(&EphemerisError::NoDataBlock { api_error: None }), None);
+        assert!(availability_bound_of(&EphemerisError::HttpStatus(400)).is_none());
     }
 
     // --- M9 retry policy (pure — no net feature, WASM-safe) ------------------

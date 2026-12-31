@@ -83,8 +83,14 @@ pub enum EphemerisError {
 
     /// The JSON envelope had no `result` string — typically an API error
     /// object (e.g. an unknown body id) rather than an ephemeris.
-    #[error("Horizons response had no `result` field")]
-    MissingResult,
+    /// `api_error` carries the envelope's `error` field when present
+    /// (D100), so the failure message can state the API's own reason.
+    #[error("Horizons response had no `result` field{}", api_note(api_error))]
+    MissingResult {
+        /// The envelope's `error` field when present — the API's own
+        /// reason for the refusal (D100).
+        api_error: Option<String>,
+    },
 
     /// A string that should have been a Horizons catalog id was not
     /// (e.g. building a [`crate::model::CacheKey`] from a named request).
@@ -92,8 +98,22 @@ pub enum EphemerisError {
     NotAnId(String),
 
     /// The response did not contain a `$$SOE ... $$EOE` data block.
-    #[error("no ephemeris block found in response")]
-    NoDataBlock,
+    ///
+    /// `api_error` carries the JSON envelope's `error` field when the API
+    /// paired the block-less `result` with one (D100 — docs/horizons-api.md
+    /// finding 13): a VECTORS window whose `START_TIME` precedes the
+    /// target's ephemeris availability is refused WHOLESALE —
+    /// `error: "No ephemeris for target … prior to …"` with the body's
+    /// narrative in `result` and no CSV block. Callers surface the text in
+    /// the failure message, and the worker clamp-retries against the
+    /// bound stated in it.
+    #[error("no ephemeris block found in response{}", api_note(api_error))]
+    NoDataBlock {
+        /// The envelope's `error` field when present — the API's own
+        /// reason for the refusal, including the availability bound
+        /// ("… prior to …") the worker clamp-retries against (D100).
+        api_error: Option<String>,
+    },
 
     /// A data row had a different column count than expected.
     #[error("malformed ephemeris row (expected at least {expected} columns, got {found})")]
@@ -112,6 +132,16 @@ pub enum EphemerisError {
         /// The raw, unparseable text.
         raw: String,
     },
+}
+
+/// The Display suffix the envelope-carrying variants append when the API's
+/// own `error` field rides along: `" (API: <text>)"`. Empty when there is
+/// nothing to add (D100 — the reason must never be swallowed).
+fn api_note(api_error: &Option<String>) -> String {
+    match api_error {
+        Some(s) => format!(" (API: {s})"),
+        None => String::new(),
+    }
 }
 
 /// One parsed ephemeris record: a time (as Julian Date and as a calendar
@@ -133,7 +163,7 @@ pub fn parse_vectors_csv(text: &str) -> Result<Vec<EphemerisRecord>, EphemerisEr
     // Ephemeris) and $$EOE (End Of Ephemeris).
     let start = text
         .find("$$SOE")
-        .ok_or(EphemerisError::NoDataBlock)?;
+        .ok_or(EphemerisError::NoDataBlock { api_error: None })?;
     let body = &text[start + "$$SOE".len()..];
     let end = body.find("$$EOE").unwrap_or(body.len());
     let block = &body[..end];
@@ -185,7 +215,7 @@ pub fn parse_vectors_csv(text: &str) -> Result<Vec<EphemerisRecord>, EphemerisEr
     }
 
     if out.is_empty() {
-        return Err(EphemerisError::NoDataBlock);
+        return Err(EphemerisError::NoDataBlock { api_error: None });
     }
     Ok(out)
 }
@@ -224,7 +254,26 @@ $$EOE
 
     #[test]
     fn missing_block_errors() {
-        assert!(matches!(parse_vectors_csv("no data here"), Err(EphemerisError::NoDataBlock)));
+        assert!(matches!(parse_vectors_csv("no data here"), Err(EphemerisError::NoDataBlock { .. })));
+    }
+
+    #[test]
+    fn api_error_rides_into_the_display() {
+        // D100: the envelope's reason must not be swallowed — a refusal
+        // message carries the API's own text (the live MMX phrasing).
+        let e = EphemerisError::NoDataBlock {
+            api_error: Some("No ephemeris for target \"MMX (spacecraft)\" prior to A.D. 2026-OCT-19 19:42:09.1824 TDB".to_string()),
+        };
+        let msg = e.to_string();
+        assert!(msg.contains("no ephemeris block found in response"));
+        assert!(msg.contains("No ephemeris for target"));
+        assert!(msg.contains("2026-OCT-19 19:42:09.1824"));
+        // No API text -> no suffix (the bare form stays for parser-only
+        // failures, e.g. a truncated CSV block).
+        let bare = EphemerisError::NoDataBlock { api_error: None };
+        assert_eq!(bare.to_string(), "no ephemeris block found in response");
+        let missing = EphemerisError::MissingResult { api_error: None };
+        assert_eq!(missing.to_string(), "Horizons response had no `result` field");
     }
 
     #[test]

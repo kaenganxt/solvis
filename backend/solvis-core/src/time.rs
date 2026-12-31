@@ -120,7 +120,10 @@ fn parse_ymd(s: &str) -> Option<(i64, i64, i64)> {
 
 /// Days since 1970-01-01 for a civil date (Hinnant, inverse of
 /// [`civil_from_days`]). Exact for the proleptic Gregorian calendar.
-fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
+/// Crate-internal: `horizons::availability_bound` converts the API's
+/// stated availability bounds ("… prior to A.D. 2026-OCT-19 …") through
+/// it (D100).
+pub(crate) fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
     // Shift March-based: Jan/Feb belong to the previous year.
     let y = if m <= 2 { y - 1 } else { y };
     let era = if y >= 0 { y } else { y - 399 } / 400;

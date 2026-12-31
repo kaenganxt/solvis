@@ -84,4 +84,20 @@ Tested against the real API; these are load-bearing for the design:
     `step_size=1d` returns the full listing live (67 421 chars) —
     `HorizonsRequest::catalog_listing()` + `HorizonsClient::fetch_mb_catalog` (net-gated thin
     wrapper over `fetch_result`; parsing stays a separate ungated step).
+13. **⚠️ Window refusals are ALL-OR-NOTHING, and the envelope pairs `error` with `result`**
+    (verified live 2026-12-31 against MMX −239): a VECTORS window whose `START_TIME` precedes
+    the target's ephemeris availability is refused **WHOLESALE** — the post-bound part is NOT
+    served. MMX launched 2026-10-19 19:41:03 UTC; its ephemeris availability starts
+    **2026-OCT-19 19:42:09.1824 TDB** (mission narrative: tracking data through Dec 6, 2026,
+    prediction thereafter — December windows serve fine). A window of Oct 10 → Oct 24 (the
+    14-day grid cell the app requests for a sim date of Oct 20) returned BOTH fields:
+    `{"error":"No ephemeris for target \"MMX (spacecraft)\" prior to A.D. 2026-OCT-19 19:42:09.1824 TDB",
+    "result":"<mission narrative — no $$SOE block>"}` — a `result`-only read reports `NoDataBlock`
+    and swallows the reason; the `error` field IS the reason AND the availability bound. Handling
+    (D100): `horizons::envelope_error` extracts it into the `NoDataBlock`/`MissingResult` Display
+    (surfaced in panel/CLI messages); `horizons::availability_bound` parses the bound (hand-rolled,
+    no regex — D4) and the worker clamps the window start to bound + 60 s and retries once
+    (disk-checked first — zero-network revisits). Date-only windows inherit the trap: a `START_TIME`
+    at 00:00 of the launch DAY is still refused (the bound is 19:42). A window entirely before
+    availability cannot clamp (start would sit past stop) and fails with the API's text.
 
