@@ -233,6 +233,18 @@ here before writing GDScript against "what the docs say".
   `ALL CHECKS PASSED`" as a pass (noted in the log); `FAILURES PRESENT` /
   timeout / no marker still fails the gate. Don't chase teardown crashes as
   regressions in harness edits — re-run on an idle machine to confirm.
+- **The headless *editor* teardown races the same way — SIGABRT after a
+  completed import** — `godot --headless --editor --path game --quit`
+  finishes the scan (both `[ DONE ]` phases print) and can then die with
+  exit **134** + `ERROR: Parameter "singleton" is null. at: is_cmdline_mode
+  (editor/editor_node.cpp:6811)` — a shutdown-time query of the torn-down
+  EditorNode singleton. Same family as the m8 race above; load-dependent;
+  measured 2027-01-02 on **both** the Arch and the official 4.8-stable
+  binaries (1-in-3 official runs; found by simulating the CI runner — the
+  first CI run died earlier, on Godot staging, and never reached it).
+  Consequence: `step_import` in check.sh uses the same marker verdict as
+  `run_godot_gate` — nonzero exit after the `loading_editor_layout` `[ DONE ]`
+  is a pass (noted in the log); no marker = a real mid-scan failure.
 
 ## 5. Hard constraints (never violate)
 
@@ -309,7 +321,9 @@ timeout 180 godot --headless --path game --script res://tests/m11_check.gd # rea
 Under high machine load the engine's headless *teardown* can SIGSEGV after the
 verdict is printed (exit 139 despite `ALL CHECKS PASSED` — pre-existing race,
 §4). Run by hand, the marker line is the verdict; `scripts/check.sh` carries
-the same rule for its m5–m11 steps (nonzero exit + marker = pass, noted).
+the same rule for its m5–m11 steps (nonzero exit + marker = pass, noted) and
+for the editor-import step, whose teardown race aborts with exit 134
+(`Parameter "singleton" is null`) after the import completes (§4).
 
 ### Visual gate (real rasterization — Xvfb + Mesa llvmpipe, no GPU needed)
 

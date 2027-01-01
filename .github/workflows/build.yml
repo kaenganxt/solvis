@@ -55,7 +55,14 @@ jobs:
           rm "${{ runner.temp }}/godot.zip"
 
       - name: Put Godot on PATH
-        run: echo "${{ runner.temp }}/godot" >> "$GITHUB_PATH"
+        # The release zip extracts as Godot_v<ver>-stable_linux.x86_64, but
+        # check.sh and the export step invoke it as `godot` — rename in place.
+        # Unconditional (not gated on a cache miss): a Godot cache saved
+        # before this rename may predate it and would otherwise stay broken.
+        run: |
+          dir="${{ runner.temp }}/godot"
+          [ -e "$dir/godot" ] || mv "$dir"/Godot_v*-stable_linux.x86_64 "$dir/godot"
+          echo "$dir" >> "$GITHUB_PATH"
 
       - name: Install Xvfb + Mesa software GL (render smoke)
         # The runner image does not reliably ship these; install only when
@@ -137,7 +144,14 @@ jobs:
           cp "${{ runner.temp }}/godot-templates/"* "$dest/"
 
       - name: Put Godot on PATH
-        run: echo "${{ runner.temp }}/godot" >> "$GITHUB_PATH"
+        # The release zip extracts as Godot_v<ver>-stable_linux.x86_64, but
+        # check.sh and the export step invoke it as `godot` — rename in place.
+        # Unconditional (not gated on a cache miss): a Godot cache saved
+        # before this rename may predate it and would otherwise stay broken.
+        run: |
+          dir="${{ runner.temp }}/godot"
+          [ -e "$dir/godot" ] || mv "$dir"/Godot_v*-stable_linux.x86_64 "$dir/godot"
+          echo "$dir" >> "$GITHUB_PATH"
 
       - name: Stage the release library into the project
         # The .gdextension release entry must point INSIDE the project so the

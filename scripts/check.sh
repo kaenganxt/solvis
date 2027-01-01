@@ -95,7 +95,26 @@ step_test()   { (cd backend && cargo test --workspace); }
 step_wasm()   { (cd backend && cargo check -p solvis-core --target wasm32-unknown-unknown); }
 
 # --- frontend ----------------------------------------------------------------
-step_import() { godot --headless --editor --path game --quit; }      # editor import pass (D9)
+# Editor import pass (D9). Verdict = the completion marker, not the raw exit
+# code — same headless-teardown race family as the m* harnesses below (§4):
+# after the import finishes, the shutdown can SIGABRT (exit 134,
+# ERROR: Parameter "singleton" is null at editor_node.cpp is_cmdline_mode) —
+# measured 2027-01-02 on BOTH the Arch and the official 4.8-stable binaries,
+# load-dependent (1-in-3 official runs locally). Non-zero exit after the final
+# phase prints [ DONE ] is a pass (noted); an abort without the marker
+# (mid-scan) fails.
+step_import() {
+  local out code
+  out=$(godot --headless --editor --path game --quit 2>&1)
+  code=$?
+  printf '%s\n' "$out"
+  if [ "$code" -ne 0 ] && printf '%s' "$out" | grep -qE 'DONE.*loading_editor_layout'; then
+    printf '  (note: exit %d after the import completed — known headless-teardown\n' "$code"
+    printf '   race under load, AGENTS.md §4; the import verdict is the marker)\n'
+    return 0
+  fi
+  return "$code"
+}
 # The m*_check harnesses print "ALL CHECKS PASSED" only when every check passed,
 # then quit(0); any failure prints "FAILURES PRESENT" and quits 1. Under high
 # machine load the engine's headless *teardown* can SIGSEGV after that verdict
