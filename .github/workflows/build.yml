@@ -26,7 +26,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
 
       - name: Install the pinned Rust toolchain
         # backend/rust-toolchain.toml pins 1.98.1 (+ clippy/rustfmt + the
@@ -40,7 +40,7 @@ jobs:
 
       - name: Cache Godot binaries
         id: cache-godot
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: ${{ runner.temp }}/godot
           key: godot-${{ env.GODOT_VERSION }}-stable-linux-x86_64
@@ -79,7 +79,7 @@ jobs:
     needs: verify
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
 
       - name: Install the pinned Rust toolchain
         run: cd backend && rustc --version && cargo --version
@@ -94,7 +94,7 @@ jobs:
 
       - name: Cache Godot binaries
         id: cache-godot
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: ${{ runner.temp }}/godot
           key: godot-${{ env.GODOT_VERSION }}-stable-linux-x86_64
@@ -110,7 +110,7 @@ jobs:
 
       - name: Cache export templates
         id: cache-templates
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: ${{ runner.temp }}/godot-templates
           key: godot-${{ env.GODOT_VERSION }}-stable-export-templates-linux
@@ -158,7 +158,7 @@ jobs:
           ls -la "$GITHUB_WORKSPACE/build/"
 
       - name: Upload the executable
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: solvis-linux-x86_64
           path: |
