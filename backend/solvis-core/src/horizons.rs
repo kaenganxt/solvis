@@ -428,26 +428,53 @@ pub fn envelope_error(text: &str) -> Option<String> {
 /// bound was verified live against MMX −239 on 2026-12-31).
 pub const AVAILABILITY_MARGIN_SECS: f64 = 60.0;
 
+/// Which edge of the requested window an availability bound constrains —
+/// the refusal states it, and the worker clamps that edge accordingly
+/// (D100/D101).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum AvailabilitySide {
+    /// "… prior to B …" — the window's `START_TIME` precedes availability;
+    /// the worker lifts the start to B (+ margin).
+    Before,
+    /// "… after B …" — the window's `STOP_TIME` exceeds availability; the
+    /// worker lowers the stop to B (− margin).
+    After,
+}
+
 /// The availability bound stated in a Horizons "no ephemeris" refusal, as
-/// a Julian Date (UT).
+/// a Julian Date (UT), plus the window edge it constrains.
 ///
-/// The live phrasing (verified 2026-12-31 against MMX −239, whose cell
-/// window started before the 2026-10-19 launch):
+/// The live phrasings (both verified against MMX −239):
 /// `No ephemeris for target "MMX (spacecraft)" prior to A.D. 2026-OCT-19
-/// 19:42:09.1824 TDB` — the window's `START_TIME` precedes the target's
-/// ephemeris availability and the API refuses the WHOLE window (it does
-/// NOT serve the post-bound part).
+/// 19:42:09.1824 TDB` (2026-12-31 — a cell window starting before the
+/// 2026-10-19 launch) and `No ephemeris for target "MMX (spacecraft)"
+/// after A.D. 2027-JAN-16 00:01:09.1843 TDB` (2027-01-01 — a December
+/// cell window reaching past the 2027-01-16 end of ephemeris). Either
+/// way the API refuses the WHOLE window (it does NOT serve the
+/// in-availability part) and names the edge: `START` (Before) or `STOP`
+/// (After).
 ///
-/// Hand-rolled, no regex (D4): locate "prior to", skip the optional
-/// `A.D. `/`B.C. ` era tag, then `YYYY-MON-DD` (three-letter month names,
-/// case-insensitive) plus an optional `HH:MM:SS[.frac]` time-of-day (the
-/// sub-second fraction is dropped — meaningless on a whole-second wire,
-/// and [`AVAILABILITY_MARGIN_SECS`] covers the rounding). Anything else
+/// Hand-rolled, no regex (D4): locate the marker ("prior to" / "after" —
+/// the one that appears), skip the optional `A.D. `/`B.C. ` era tag, then
+/// `YYYY-MON-DD` (three-letter month names, case-insensitive) plus an
+/// optional `HH:MM:SS[.frac]` time-of-day (the sub-second fraction is
+/// dropped — meaningless on a whole-second wire, and
+/// [`AVAILABILITY_MARGIN_SECS`] covers the rounding). Anything else
 /// — a different phrasing, a garbage month, trailing junk — answers
 /// `None`: an unparseable refusal must surface the API's text, never
 /// clamp against a guessed bound.
-pub fn availability_bound(err: &str) -> Option<f64> {
-    let at = err.find("prior to")? + "prior to".len();
+pub fn availability_bound(err: &str) -> Option<(f64, AvailabilitySide)> {
+    // The marker states which edge falls outside availability; take the
+    // one that appears (the live phrasing carries exactly one). A marker
+    // inside a quoted target name only ever fails the date parse below —
+    // never a clamp against a guessed bound.
+    let (at, side) = match (err.find("prior to"), err.find("after")) {
+        (Some(a), Some(b)) if a <= b => (a + "prior to".len(), AvailabilitySide::Before),
+        (Some(_a), Some(b)) => (b + "after".len(), AvailabilitySide::After),
+        (Some(a), None) => (a + "prior to".len(), AvailabilitySide::Before),
+        (None, Some(b)) => (b + "after".len(), AvailabilitySide::After),
+        (None, None) => return None,
+    };
     let mut rest = err[at..].trim_start();
     let mut bc = false;
     if let Some(tag) = rest.strip_prefix("A.D.") {
@@ -482,11 +509,12 @@ pub fn availability_bound(err: &str) -> Option<f64> {
     if bc {
         year = -year; // astronomical year numbering (unreachable in practice)
     }
-    Some(
+    Some((
         crate::time::JD_UNIX_EPOCH
             + crate::time::days_from_civil(year, month, day) as f64
             + secs_of_day / crate::time::SECS_PER_DAY,
-    )
+        side,
+    ))
 }
 
 /// The API's three-letter month names (case-insensitive) -> month number.
@@ -508,12 +536,13 @@ fn month_code(s: &str) -> Option<i64> {
     }
 }
 
-/// The availability bound of a REFUSED window fetch, as a JD: the bound
-/// stated in a [`EphemerisError::NoDataBlock`]'s API text ("… prior to
-/// A.D. 2026-OCT-19 …"). `None` for every other failure — or a phrasing
-/// [`availability_bound`] does not know — so callers just surface the
-/// message and never clamp against a guessed bound (D100).
-pub fn availability_bound_of(err: &EphemerisError) -> Option<f64> {
+/// The availability bound of a REFUSED window fetch, as a JD plus the
+/// window edge it constrains: the bound stated in a
+/// [`EphemerisError::NoDataBlock`]'s API text ("… prior to A.D. 2026-OCT-19 …"
+/// or "… after A.D. 2027-JAN-16 …"). `None` for every other failure — or a
+/// phrasing [`availability_bound`] does not know — so callers just surface
+/// the message and never clamp against a guessed bound (D100/D101).
+pub fn availability_bound_of(err: &EphemerisError) -> Option<(f64, AvailabilitySide)> {
     match err {
         EphemerisError::NoDataBlock { api_error: Some(s) } => availability_bound(s),
         _ => None,
@@ -600,7 +629,8 @@ mod tests {
         // The exact envelope error from the live API (2026-12-31, MMX -239,
         // window starting 2026-10-10 — before the 2026-10-19 19:42 launch).
         let err = "No ephemeris for target \"MMX (spacecraft)\" prior to A.D. 2026-OCT-19 19:42:09.1824 TDB";
-        let jd = availability_bound(err).unwrap();
+        let (jd, side) = availability_bound(err).unwrap();
+        assert_eq!(side, AvailabilitySide::Before); // the START edge is refused
         // 2026-10-19 19:42:09 UT = JD 2461333.3209375 (the .1824 fraction
         // is dropped — whole-second wire, margin covers the rounding).
         assert!((jd - 2461333.3209375).abs() < 1e-6);
@@ -611,9 +641,26 @@ mod tests {
     }
 
     #[test]
+    fn availability_bound_parses_the_live_end_refusal() {
+        // The mirror phrasing (verified 2027-01-01, MMX -239, window
+        // ending 2027-02-15 — past the 2027-01-16 end of ephemeris;
+        // user report: December-2026 cells failed with this).
+        let err = "No ephemeris for target \"MMX (spacecraft)\" after A.D. 2027-JAN-16 00:01:09.1843 TDB";
+        let (jd, side) = availability_bound(err).unwrap();
+        assert_eq!(side, AvailabilitySide::After); // the STOP edge is refused
+        // 2027-01-16 00:01:09 UT = JD 2461421.5 + 69/86400 (2461406.5 is
+        // 2027-01-01 00:00 UT; +15 d; the .1843 fraction is dropped).
+        assert!((jd - (2461421.5 + 69.0 / 86400.0)).abs() < 1e-6);
+        // The clamped stop (bound − margin) stays strictly before the
+        // bound on the whole-second wire: 2027-01-16T00:00:09.
+        let clamped = JulianDate(jd - AVAILABILITY_MARGIN_SECS / crate::time::SECS_PER_DAY);
+        assert_eq!(clamped.to_horizons_dt().unwrap(), "2027-01-16T00:00:09");
+    }
+
+    #[test]
     fn availability_bound_rejects_junk() {
         // Date-only (no time-of-day) -> UT midnight.
-        assert!((availability_bound("no data prior to A.D. 2026-OCT-19").unwrap() - 2461332.5).abs() < 1e-9);
+        assert!((availability_bound("no data prior to A.D. 2026-OCT-19").unwrap().0 - 2461332.5).abs() < 1e-9);
         // Lowercase month names are accepted; garbage months are not.
         assert!(availability_bound("prior to A.D. 2026-Oct-19 12:00:00 TDB").is_some());
         assert_eq!(availability_bound("prior to A.D. 2026-FOO-19 12:00:00"), None);
@@ -623,9 +670,23 @@ mod tests {
         assert_eq!(availability_bound("prior to A.D. 2026-OCT-19x 12:00:00"), None);
         // Out-of-range time -> None.
         assert_eq!(availability_bound("prior to A.D. 2026-OCT-19 25:00:00"), None);
+        // The "after" marker parses and rejects junk the same way.
+        assert_eq!(
+            availability_bound("No ephemeris for target FOO after A.D. 2027-JAN-16 00:01:09 TDB").unwrap().1,
+            AvailabilitySide::After
+        );
+        assert_eq!(availability_bound("after A.D. 2027-FOO-16"), None);
+        assert_eq!(availability_bound("after A.D. 2027-JAN-16 25:00:00"), None);
         // The error-level matcher: only NoDataBlock carries a bound.
         assert_eq!(availability_bound_of(&EphemerisError::NoDataBlock { api_error: None }), None);
         assert!(availability_bound_of(&EphemerisError::HttpStatus(400)).is_none());
+        // A NoDataBlock with the API's end-refusal text carries the bound
+        // AND the edge (the worker clamps the stop).
+        let parsed = availability_bound_of(&EphemerisError::NoDataBlock {
+            api_error: Some("No ephemeris for target \"MMX (spacecraft)\" after A.D. 2027-JAN-16 00:01:09.1843 TDB".to_string()),
+        });
+        assert!(parsed.is_some());
+        assert_eq!(parsed.unwrap().1, AvailabilitySide::After);
     }
 
     // --- M9 retry policy (pure — no net feature, WASM-safe) ------------------

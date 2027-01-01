@@ -585,6 +585,12 @@ func _add_body(id: int, meta: Dictionary = {}) -> void:
 		"failed_cell": -1.0e18, # retry-gating bookkeeping (see _revalidate_body)
 		"failed_tier": -1,
 		"failed_ms": 0,
+		# Truncation bookkeeping (D100/D101): the cell + tier of a landed
+		# window the API could not serve in full (clamped to its
+		# availability bound) — the refine gate skips resubmits of the same
+		# cell+tier (no resubmit storm; see _revalidate_body).
+		"trunc_cell": -1.0e18,
+		"trunc_tier": -1,
 		"radius_km": _meta_radius(id, meta),
 		"tilt_deg": tilt_deg,
 		"spin_hr": spin_hr,
@@ -1458,6 +1464,17 @@ func _revalidate_body(id: int, rec: Dictionary) -> void:
 	# Covers _jd: good unless the tier moved (span/step now demand finer data).
 	if (hi - lo) >= WindowPolicyScript.span_days(tier) * 0.9 and WindowPolicyScript.step_ok(w, tier, cls):
 		return # the cached window serves the current speed
+	# A window SHORTER than the tier's span is either a tier RISE (resubmit
+	# at the new cell — m11's refinement pin) or an availability-TRUNCATED
+	# window: the API refuses anything wider than its bound (D100/D101), so
+	# the same request can never land differently — and resubmitting it
+	# every revalidation tick costs a network round trip and flickers the
+	# progress bar (user report 2027-01-01: MMX's loading bar reappearing
+	# during playback). The settle records such truncations (trunc_cell/
+	# trunc_tier — the failed_cell pattern): skip the same cell+tier; a
+	# moved cell or tier resubmits once and re-records if it truncates.
+	if float(cell["t0"]) == float(rec["trunc_cell"]) and int(tier) == int(rec["trunc_tier"]):
+		return # availability-truncated window: the same request cannot do better
 	_submit_window_for(id, rec) # refinement at the new tier's cadence
 
 ## The throttled sweep: every rendered body's window vs. the CURRENT speed
@@ -1672,6 +1689,30 @@ func _process(_delta: float) -> void:
 					# coverage now — the panel's hover tooltip names it.
 					rec["data_lo"] = float(w["start_jd"])
 					rec["data_hi"] = float(w["stop_jd"])
+					# D100/D101: a window that did NOT span the requested
+					# cell was clamped to the API's availability bound (the
+					# refusal named the edge; the worker retried against it).
+					# Record the truncation (the failed_cell pattern):
+					# _revalidate_body's refine gate keys off it, so the
+					# same cell+tier never resubmits — the request shape
+					# cannot land anything wider, and a resubmit storm
+					# flickered the progress bar (user report 2027-01-01).
+					# Only a RECORDED submission can truncate: fetch_lo > 0
+					# means _submit_window_for sent it (the startup batch's
+					# first cell records no fetch bounds).
+					var speed: float = _time_controller.speed()
+					# GDScript continues a line only on a TRAILING operator —
+					# a leading `and`/`or` on its own line ends the
+					# if-condition at the newline — so the verdict lives in
+					# a typed local instead.
+					var fetch_lo: float = float(rec["fetch_lo"])
+					var fetch_hi: float = float(rec["fetch_hi"])
+					var w_lo: float = float(w["start_jd"])
+					var w_hi: float = float(w["stop_jd"])
+					var clipped: bool = fetch_lo > 0.0 and (w_lo > fetch_lo + 1e-6 or w_hi < fetch_hi - 1e-6)
+					if clipped:
+						rec["trunc_cell"] = fetch_lo
+						rec["trunc_tier"] = WindowPolicyScript.tier_for(speed)
 				_set_data_state(id, rec, state)
 			else:
 				# Failure bookkeeping: the retry gate compares the CURRENT

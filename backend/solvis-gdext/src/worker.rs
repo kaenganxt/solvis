@@ -30,7 +30,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 
 use solvis_core::catalog::BodyId;
 use solvis_core::cache::DiskCache;
-use solvis_core::horizons::{HorizonsClient, HorizonsRequest, availability_bound_of, AVAILABILITY_MARGIN_SECS};
+use solvis_core::horizons::{HorizonsClient, HorizonsRequest, availability_bound_of, AvailabilitySide, AVAILABILITY_MARGIN_SECS};
 use solvis_core::mbcatalog::{load_mb_catalog, parse_mb_catalog, store_mb_catalog, MbEntry};
 use solvis_core::model::{CacheKey, EphemerisWindow};
 use solvis_core::objdata::{target_matches, BodyMeta};
@@ -324,40 +324,75 @@ fn process_window(
             JobEvent::Ready { id, source: WindowSource::Fetch }
         }
         Err(e) => {
-            // D100: the API refuses the WHOLE window when START_TIME
-            // precedes the target's ephemeris availability — a grid cell
-            // (window_policy.gd) that reaches back past a just-launched
-            // spacecraft lands exactly here (user report 2026-12-31: MMX
-            // −239 at 2026-10-20, one day after the 2026-10-19 launch,
-            // the 14-day cell starting Oct 10). The refusal states the
-            // bound ("No ephemeris for target … prior to …"). Clamp the
-            // start to it (+ margin) and retry ONCE — disk-checked first,
-            // so a revisit of the same cell stays network-free. A clamp
-            // that cannot help (the whole window precedes availability)
-            // falls through to the failure report, whose message now
-            // carries the API's own reason.
-            //
-            // The clamp candidate: (request, cache key) for the window
-            // starting at bound + margin — `None` when no bound is
-            // stated, the clamped start would leave an empty window, or
-            // a bound JD will not format (NaN/inf — unreachable from a
-            // parsed date, kept honest anyway).
-            let clamp = availability_bound_of(&e).and_then(|bound| {
-                let clamped = bound + AVAILABILITY_MARGIN_SECS / SECS_PER_DAY;
-                if clamped >= stop_jd {
-                    return None; // the whole window precedes availability
-                }
-                let start2 = JulianDate(clamped).to_horizons_dt()?;
-                // The first `req` owns `stop` — recompute the identical
-                // wire string for the rebuilt request.
-                let stop2 = JulianDate(stop_jd).to_horizons_dt()?;
+            // D100/D101: the API refuses the WHOLE window when either
+            // edge falls outside the target's ephemeris availability, and
+            // the refusal names the edge and the bound:
+            //   "No ephemeris for target … prior to A.D. <B> TDB" — the
+            //     START precedes availability (a cell reaching back past
+            //     a just-launched spacecraft: user report 2026-12-31,
+            //     MMX −239 at 2026-10-20, the 14-day cell starting Oct 10);
+            //   "No ephemeris for target … after A.D. <B> TDB" — the STOP
+            //     exceeds availability (user report 2027-01-01: December
+            //     cells reaching past MMX's 2027-01-16 end of ephemeris).
+            // A cell can straddle BOTH edges (a 365 d tier-2 cell around
+            // MMX's Oct 19 – Jan 16 window), so the clamp is a bounded
+            // loop: each refusal clamps exactly ONE edge — the start up
+            // to B + margin, the stop down to B − margin (the margin
+            // keeps the clamp safely inside the bound on the whole-second
+            // wire, symmetric for both directions) — and every candidate
+            // is disk-checked before fetching, so a revisit of the same
+            // cell stays network-free after the first pass (D36/D94). At
+            // most two clamps (one per edge); a clamp that cannot help —
+            // the clamped edge would cross the other one, i.e. the whole
+            // window lies outside availability (a scrub before launch or
+            // past the end of ephemeris) — or an unparseable refusal
+            // falls through to the failure report, whose message carries
+            // the API's own reason.
+            let mut s_jd = start_jd;
+            let mut t_jd = stop_jd;
+            let mut err = e;
+            let mut used_before = false;
+            let mut used_after = false;
+            loop {
+                // The clamp decision off the latest refusal: which edge
+                // moves and to where — `None` when no clamp can help (no
+                // bound stated, this edge already clamped, or the clamped
+                // edge would cross the other one). The `used_*` flags
+                // bound the loop: at most one clamp per edge.
+                let next = match availability_bound_of(&err) {
+                    Some((bound, AvailabilitySide::Before)) if !used_before => {
+                        used_before = true;
+                        let c = bound + AVAILABILITY_MARGIN_SECS / SECS_PER_DAY;
+                        if c < t_jd { Some((c, t_jd)) } else { None }
+                    }
+                    Some((bound, AvailabilitySide::After)) if !used_after => {
+                        used_after = true;
+                        let c = bound - AVAILABILITY_MARGIN_SECS / SECS_PER_DAY;
+                        if c > s_jd { Some((s_jd, c)) } else { None }
+                    }
+                    _ => None,
+                };
+                let Some((ns, nt)) = next else {
+                    return JobEvent::Failed { id, message: format!("Horizons fetch failed: {err}") };
+                };
+                s_jd = ns;
+                t_jd = nt;
+                // Rebuild the request for the clamped edges (a finite JD
+                // always formats — to_horizons_dt only rejects NaN/inf,
+                // unreachable from a parsed date; kept honest anyway).
+                let (Some(start2), Some(stop2)) =
+                    (JulianDate(s_jd).to_horizons_dt(), JulianDate(t_jd).to_horizons_dt())
+                else {
+                    return JobEvent::Failed { id, message: "window bounds are not valid Julian Dates".into() };
+                };
                 let req2 = HorizonsRequest::new(id.to_string(), center)
                     .window(start2, stop2)
                     .step_size(step)
                     .as_vectors();
-                CacheKey::from_request(&req2).ok().map(|key2| (req2, key2))
-            });
-            if let Some((req2, key2)) = clamp {
+                let key2 = match CacheKey::from_request(&req2) {
+                    Ok(k) => k,
+                    Err(e) => return JobEvent::Failed { id, message: format!("invalid query: {e}") },
+                };
                 // Disk first: a previous session may already have cached
                 // this exact clamped window — serve it offline (bounded
                 // revisits, D36).
@@ -381,14 +416,14 @@ fn process_window(
                         return JobEvent::Ready { id, source: WindowSource::Fetch };
                     }
                     Err(e2) => {
-                        return JobEvent::Failed {
-                            id,
-                            message: format!("Horizons fetch failed (clamped to the availability bound): {e2}"),
-                        };
+                        // The clamped window was refused too — its
+                        // refusal may name the OTHER edge (a cell
+                        // straddling both availability bounds): loop
+                        // around and clamp that one.
+                        err = e2;
                     }
                 }
             }
-            JobEvent::Failed { id, message: format!("Horizons fetch failed: {e}") }
         }
     }
 }

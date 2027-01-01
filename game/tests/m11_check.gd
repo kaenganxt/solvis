@@ -31,6 +31,10 @@ extends SceneTree
 ##         out the 1000 ms storm guard (tick-driven), a moved tier retries;
 ##       - a scrub past the coverage hides the body (stale) and refetches the
 ##         new cell; a speed change refines every valid body to the new tier;
+##       - a TRUNCATED landing (a window the API clamped to its availability
+##         bound — D100/D101) records trunc_cell/trunc_tier at the settle and
+##         the refine gate skips the same cell+tier: no resubmit storm, no
+##         progress-bar flicker (user report 2027-01-01);
 ##       - remove_body drops the body (list rebuild, follow released) and the
 ##         drain DROPS settles for removed ids (no mission_finished).
 ##   (c) SolarSystem3D in MOCK MODE (mock provider injected): the mode flag
@@ -573,6 +577,47 @@ func _test_backend_mode() -> void:
 	# drain round — M9's emission contract.)
 	_check(rig.follow_id == probe_id and float(rig.follow_distance) == 500.0,
 		"refetch landing for the FOLLOWED body keeps the user's zoom distance (D99)")
+
+	# --- availability truncation: a SHORTER-than-cell window does NOT
+	# resubmit (D100/D101): the API refuses windows wider than its
+	# availability bound, so a truncated landing (the worker clamps to the
+	# bound and retries) must not re-enter the refine loop every tick —
+	# that storm costs a network round trip per sweep and flickers the
+	# progress bar (user report 2027-01-01: MMX's loading bar reappearing
+	# during playback). The settle records trunc_cell/trunc_tier (the
+	# failed_cell pattern) and the refine gate skips the same cell+tier;
+	# a tier move still refines (the pin below holds) ----------------------
+	var jd_trunc: float = jd_before + 33.0
+	var cell_trunc: Dictionary = WindowPolicyScript.window_for(jd_trunc, speed, "planet")
+	# _jd strictly inside the cell's first day — deterministic: the grid
+	# index survives a +1 d nudge from the cell's own t0 (pad 1.75 < 14).
+	sys.set_time_jd(float(cell_trunc["t0"]) + 1.0)
+	# A truncated landing: the window spans 5.5 d of the 14 d cell, INSIDE
+	# it and covering the new _jd (t0+1) — the settle records the
+	# truncation against the body's last recorded request (fetch_lo/hi).
+	_seed_window(fake, Mock.EARTH, float(cell_trunc["t0"]) + 0.5, float(cell_trunc["t0"]) + 6.0, 13)
+	fake.queue.append({"id": Mock.EARTH, "ok": true, "message": "", "source": "fetch"})
+	var bodies: Dictionary = sys.get("_bodies")
+	var earth_rec: Dictionary = bodies[Mock.EARTH]
+	var trunc_done := false
+	for i in range(0, 40):
+		await process_frame
+		if float(earth_rec["trunc_cell"]) > 0.0:
+			trunc_done = true
+			break
+	_check(trunc_done, "a shorter-than-cell landing records the truncation (settle bookkeeping)")
+	_check(float(earth_rec["trunc_cell"]) == float(cell_trunc["t0"])
+		and int(earth_rec["trunc_tier"]) == 0
+		and sys.get_body_node(Mock.EARTH).visible,
+		"truncation recorded against the requested cell at tier 0; the body stays visible")
+	# The gate: a sweep at the SAME cell+tier adds NO Earth request (no
+	# resubmit storm). Mars/the probe may legitimately resubmit (their
+	# windows moved out of coverage on the scrub) — the pin counts
+	# EARTH's single-id requests only.
+	var earth_before: int = _count_single(fake, Mock.EARTH)
+	sys.call("_revalidate_all")
+	_check(_count_single(fake, Mock.EARTH) == earth_before,
+		"truncated window: a same-cell sweep does NOT resubmit (no progress-bar loop)")
 
 	# --- the speed change: every valid body refines to the new tier -------------
 	# A 14 d-span window cannot serve tier 1 (60 d): the refinement submits

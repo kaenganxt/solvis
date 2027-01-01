@@ -100,4 +100,21 @@ Tested against the real API; these are load-bearing for the design:
     (disk-checked first — zero-network revisits). Date-only windows inherit the trap: a `START_TIME`
     at 00:00 of the launch DAY is still refused (the bound is 19:42). A window entirely before
     availability cannot clamp (start would sit past stop) and fails with the API's text.
+    **The refusal has a MIRROR image at the END of availability** (verified live 2027-01-01,
+    same target): a window whose `STOP_TIME` exceeds availability ends is refused with
+    `{"error":"No ephemeris for target \"MMX (spacecraft)\" after A.D. 2027-JAN-16 00:01:09.1843 TDB",
+    "result":"<narrative — no $$SOE block>"}` — MMX's trajectory files end 2027-Jan-16
+    (`OEM_P_s261019_e261221_n00000-n0013`), so December-2026 grid cells reaching into
+    January fail (user report 2027-01-01). Handling (D101): `availability_bound` parses BOTH
+    markers ("prior to" → the START edge, "after" → the STOP edge — `AvailabilitySide`), and
+    the worker's clamp-retry is a bounded loop: each refusal clamps ONE edge (start + 60 s,
+    stop − 60 s — the margin keeps the clamp inside the bound on the whole-second wire,
+    symmetric), every candidate disk-checked first. A cell can STRADDLE both bounds (a 365 d
+    tier-2 cell around MMX's window: starts months before launch, ends months past the
+    files) — two refusals, two clamps, one landing (probe-verified live: [Oct 19 19:43,
+    Jan 15 19:43] at 1 d cadence). A window entirely outside availability cannot clamp
+    (the clamped edge crosses the other one) and fails with the API's text — before launch
+    OR after the files end. The API clips samples to its own grid: a clamped stop of
+    `2027-01-16T00:00:09` at 1 h cadence lands its last sample at Jan 16 00:00 — still
+    inside the bound.
 
