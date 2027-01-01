@@ -5,6 +5,9 @@ compatibility_minimum = 4.8
 ; Feature-tag keys (godot-docs/engine_details/engine_api/gdextension/gdextension_file.rst):
 ; the stock (release) engine binary loads linux.release.x86_64, a debug editor build
 ; loads linux.debug.x86_64. Keep both pointing at the matching cargo build dir (D9).
+; The release entry must live INSIDE the project: the exporter packages the library a
+; feature-tag match selects (D102) — game/libsolvis.so is the release build, copied in
+; by the CI pipeline (and by hand for local release-engine runs).
 [libraries]
 linux.debug.x86_64 = "res://../backend/target/debug/libsolvis.so"
-linux.release.x86_64 = "res://../backend/target/release/libsolvis.so"
+linux.release.x86_64 = "res://libsolvis.so"

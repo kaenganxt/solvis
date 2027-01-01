@@ -150,9 +150,34 @@ impl DiskCache {
     /// the choice is deterministic. Corrupt or unreadable files are skipped,
     /// never an error. Returns `None` when nothing usable is cached.
     pub fn load_latest_for_id(&self, id: i64) -> Option<EphemerisWindow> {
+        let candidates = self.valid_windows_for_id(id);
+        Self::pick_widest(candidates.iter())
+    }
+
+    /// Find a cached window for `id` whose sampled range CONTAINS `jd` (D103).
+    ///
+    /// The widest-window rule above can land on a window that MISSES the
+    /// query while another persisted window covers it — and `state_at` gates
+    /// on range (M11), so a covering window must not be shadowed. Same
+    /// enumeration + widest-first/ties-by-name choice, filtered to
+    /// `window.contains(jd)` (the 1e-9-inclusive check `state_at_within`
+    /// uses). Corrupt or unreadable files are skipped, never an error.
+    pub fn load_covering_for_id(&self, id: i64, jd: f64) -> Option<EphemerisWindow> {
+        let candidates = self.valid_windows_for_id(id);
+        Self::pick_widest(candidates.iter().filter(|(_, w)| w.contains(jd)))
+    }
+
+    /// Enumerate `{id}_*.json` under the cache dir, parse each, and keep the
+    /// windows whose `key.id` matches `id` — as (file name, window) pairs.
+    /// Corrupt or unreadable files are skipped, never an error; a missing or
+    /// unreadable directory yields no candidates.
+    fn valid_windows_for_id(&self, id: i64) -> Vec<(String, EphemerisWindow)> {
         let prefix = format!("{id}_");
-        let mut best: Option<(EphemerisWindow, String)> = None;
-        let entries = std::fs::read_dir(&self.dir).ok()?;
+        let mut out = Vec::new();
+        let entries = match std::fs::read_dir(&self.dir) {
+            Ok(e) => e,
+            Err(_) => return out,
+        };
         for entry in entries.flatten() {
             let name = entry.file_name().to_string_lossy().into_owned();
             if !name.starts_with(&prefix) || !name.ends_with(".json") {
@@ -166,21 +191,34 @@ impl DiskCache {
                 Ok(w) => w,
                 Err(_) => continue,
             };
-            if window.key.id != id {
-                continue;
+            if window.key.id == id {
+                out.push((name, window));
             }
-            let better = match &best {
+        }
+        out
+    }
+
+    /// The widest candidate (most samples); ties break on file name so the
+    /// choice is deterministic regardless of directory enumeration order.
+    fn pick_widest<'a>(
+        cands: impl Iterator<Item = &'a (String, EphemerisWindow)>,
+    ) -> Option<EphemerisWindow> {
+        let mut best: Option<&(String, EphemerisWindow)> = None;
+        for c in cands {
+            let better = match best {
                 None => true,
-                Some((bw, bn)) => {
-                    window.records.len() > bw.records.len()
-                        || (window.records.len() == bw.records.len() && name < *bn)
+                Some((bn, bw)) => {
+                    // (file name, window) pairs: more samples wins; ties
+                    // break on the file name.
+                    c.1.records.len() > bw.records.len()
+                        || (c.1.records.len() == bw.records.len() && c.0 < *bn)
                 }
             };
             if better {
-                best = Some((window, name));
+                best = Some(c);
             }
         }
-        best.map(|(w, _)| w)
+        best.map(|(_, w)| w.clone())
     }
 }
 
@@ -304,6 +342,61 @@ mod tests {
         // Unknown id => None.
         assert!(cache.load_latest_for_id(999_999).is_none());
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn load_covering_for_id_beats_a_wider_non_covering_window() {
+        let dir = std::env::temp_dir().join(format!("solvis-cache-test5-{}", std::process::id()));
+        let cache = DiskCache::open(&dir).expect("open");
+
+        // The m8 regression shape (D103): a wide recent window and a narrow
+        // J2000 window for the same body. The recent one has MORE samples,
+        // so the widest-window rule lands on it — but it misses the J2000
+        // query the covering lookup has to answer.
+        let recent_key = CacheKey {
+            id: BodyId::MOON.0,
+            center: "@10".into(),
+            start: "2026-12-19".into(),
+            stop: "2026-12-30".into(),
+            step: "1d".into(),
+        };
+        let recent = EphemerisWindow::new(
+            recent_key.clone(),
+            vec![rec(2_461_394.5), rec(2_461_395.5), rec(2_461_396.5), rec(2_461_397.5)],
+        );
+        cache.store(&recent_key, &recent).expect("store recent");
+        let j2000_key = CacheKey {
+            id: BodyId::MOON.0,
+            center: "@10".into(),
+            start: "2000-01-01".into(),
+            stop: "2000-01-03".into(),
+            step: "1d".into(),
+        };
+        let j2000 = EphemerisWindow::new(j2000_key.clone(), vec![rec(2_451_545.0), rec(2_451_546.0)]);
+        cache.store(&j2000_key, &j2000).expect("store j2000");
+
+        // The widest-window scan still lands on the 4-sample December window...
+        assert_eq!(
+            cache.load_latest_for_id(BodyId::MOON.0).expect("widest").records.len(),
+            4,
+            "the widest rule is unchanged"
+        );
+        // ...but the covering lookup must return the J2000 window for J2000.
+        let covering = cache.load_covering_for_id(BodyId::MOON.0, 2_451_545.0).expect("covering window");
+        assert_eq!(covering.records.len(), 2, "a covering window must not be shadowed by a wider miss");
+        assert!(covering.contains(2_451_545.0));
+        // A query inside the December window still answers from there.
+        let dec = cache.load_covering_for_id(BodyId::MOON.0, 2_461_395.5).expect("december window");
+        assert_eq!(dec.records.len(), 4);
+        // A query outside both windows: None even though windows exist.
+        assert!(cache.load_covering_for_id(BodyId::MOON.0, 2_470_000.0).is_none());
+        std::fs::remove_dir_all(&dir).ok();
+
+        // Empty cache: None, never a panic.
+        let dir2 = std::env::temp_dir().join(format!("solvis-cache-test6-{}", std::process::id()));
+        let cache2 = DiskCache::open(&dir2).expect("open");
+        assert!(cache2.load_covering_for_id(BodyId::MOON.0, 2_451_545.0).is_none());
+        std::fs::remove_dir_all(&dir2).ok();
     }
 }
 

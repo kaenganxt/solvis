@@ -47,6 +47,7 @@ solvis/
 │   └── shaders/       sun_glow.gdshader (Sun glow, unshaded spatial)
 ├── docs/              architecture.md / decisions.md / horizons-api.md
 ├── scripts/           check.sh — all verification gates in one command (§6)
+├── .github/workflows/ build.yml — CI: full gate suite + Linux x86_64 export (D102)
 ├── godot-docs/        local Godot 4.8 docs reference (untracked, 459 MB)
 ├── CHANGELOG.md       milestone history + change log
 └── PLAN.md / AGENTS.md / README.md / LICENSE / .editorconfig / .gitignore
@@ -348,9 +349,16 @@ Offline tests use the recorded fixtures in `backend/solvis-core/fixtures/`
 
 `./scripts/check.sh` runs every gate above in order (build → clippy → test →
 wasm → editor import → m5–m11 → render smoke), collects pass/fail per step, and
-exits non-zero if anything failed. `--skip-render` omits the visual gate. The
-script is the executable mirror of this section — when a command changes here,
-change it there too.
+exits non-zero if anything failed. `--skip-render` omits the visual gate. Before
+the frontend gates it also seeds the m8/m9 disk-cache gate fixture — the recorded
+Earth J2000 window (`game/tests/fixtures/cache/`, under the exact
+`CacheKey::file_name()` m9's exact-key disk hit needs) — into
+`$HOME/.cache/solvis` **copy-if-missing** (D104), so the offline disk-cache
+gates are reproducible on a fresh checkout. CI (`.github/workflows/build.yml`,
+D102) runs this same suite on push/PR and, gated on it, exports the Linux
+x86_64 executable (release GDExtension staged at `game/libsolvis.so` → the
+exporter packages it next to the game). The script is the executable mirror of
+this section — when a command changes here, change it there too.
 
 ## 7. Definition of done (per change / milestone)
 

@@ -1,0 +1,168 @@
+name: Build
+
+# Builds the Linux x86_64 executable (the supported platform — README:
+# "Linux only for now"): the game export with the release GDExtension
+# bundled, after the full verification suite (scripts/check.sh, AGENTS.md
+# §6–§7) passes. Godot 4.8 + export templates come from the official
+# godotengine/godot 4.8-stable release assets (same version the project
+# targets; backend/godot-api/ dumps match it).
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  GODOT_VERSION: "4.8"
+
+jobs:
+  verify:
+    name: Verification gates
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Install the pinned Rust toolchain
+        # backend/rust-toolchain.toml pins 1.98.1 (+ clippy/rustfmt + the
+        # wasm32 target); the first cargo invocation in backend/ installs it.
+        run: cd backend && rustc --version && cargo --version
+
+      - name: Cache cargo build + registry
+        uses: swatinem/rust-cache@v2
+        with:
+          workspaces: backend
+
+      - name: Cache Godot binaries
+        id: cache-godot
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/godot
+          key: godot-${{ env.GODOT_VERSION }}-stable-linux-x86_64
+
+      - name: Install Godot ${{ env.GODOT_VERSION }}
+        if: steps.cache-godot.outputs.cache-hit != 'true'
+        run: |
+          mkdir -p "${{ runner.temp }}/godot"
+          curl -sSL -o "${{ runner.temp }}/godot.zip" \
+            "https://github.com/godotengine/godot/releases/download/${GODOT_VERSION}-stable/Godot_v${GODOT_VERSION}-stable_linux.x86_64.zip"
+          unzip -q "${{ runner.temp }}/godot.zip" -d "${{ runner.temp }}/godot"
+          rm "${{ runner.temp }}/godot.zip"
+
+      - name: Put Godot on PATH
+        run: echo "${{ runner.temp }}/godot" >> "$GITHUB_PATH"
+
+      - name: Install Xvfb + Mesa software GL (render smoke)
+        # The runner image does not reliably ship these; install only when
+        # something is missing (check.sh's render gate needs Xvfb + llvmpipe).
+        run: |
+          PKGS="xvfb libgl1 libglx-mesa0 libgl1-mesa-dri"
+          if ! dpkg -s $PKGS >/dev/null 2>&1; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends $PKGS
+          fi
+
+      - name: Run all gates (scripts/check.sh)
+        # check.sh also seeds the m8/m9 gate fixture cache (copy-only-if-
+        # missing) so the disk-cache gates are reproducible on this fresh
+        # runner — see scripts/check.sh + AGENTS.md §6.
+        run: ./scripts/check.sh
+
+  executable:
+    name: Linux x86_64 executable
+    runs-on: ubuntu-latest
+    needs: verify
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Install the pinned Rust toolchain
+        run: cd backend && rustc --version && cargo --version
+
+      - name: Cache cargo build + registry
+        uses: swatinem/rust-cache@v2
+        with:
+          workspaces: backend
+
+      - name: Build the release GDExtension
+        run: cargo build --release -p solvis-gdext --manifest-path backend/Cargo.toml
+
+      - name: Cache Godot binaries
+        id: cache-godot
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/godot
+          key: godot-${{ env.GODOT_VERSION }}-stable-linux-x86_64
+
+      - name: Install Godot ${{ env.GODOT_VERSION }}
+        if: steps.cache-godot.outputs.cache-hit != 'true'
+        run: |
+          mkdir -p "${{ runner.temp }}/godot"
+          curl -sSL -o "${{ runner.temp }}/godot.zip" \
+            "https://github.com/godotengine/godot/releases/download/${GODOT_VERSION}-stable/Godot_v${GODOT_VERSION}-stable_linux.x86_64.zip"
+          unzip -q "${{ runner.temp }}/godot.zip" -d "${{ runner.temp }}/godot"
+          rm "${{ runner.temp }}/godot.zip"
+
+      - name: Cache export templates
+        id: cache-templates
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/godot-templates
+          key: godot-${{ env.GODOT_VERSION }}-stable-export-templates-linux
+
+      - name: Download the export templates
+        if: steps.cache-templates.outputs.cache-hit != 'true'
+        run: |
+          mkdir -p "${{ runner.temp }}/godot-templates"
+          curl -sSL -o "${{ runner.temp }}/templates.tpz" \
+            "https://github.com/godotengine/godot/releases/download/${GODOT_VERSION}-stable/Godot_v${GODOT_VERSION}-stable_export_templates.tpz"
+          # Only the Linux x86_64 templates are needed (the supported platform).
+          unzip -q "${{ runner.temp }}/templates.tpz" \
+            "templates/linux_debug.x86_64" "templates/linux_release.x86_64" \
+            -d "${{ runner.temp }}/templates"
+          mv "${{ runner.temp }}/templates/templates/"* "${{ runner.temp }}/godot-templates/"
+          rm -rf "${{ runner.temp }}/templates" "${{ runner.temp }}/templates.tpz"
+
+      - name: Install the export templates
+        # Godot reads templates from $HOME/.local/share/godot/export_templates/
+        # <version>.stable/ (shell-expanded here — actions/cache paths are not).
+        run: |
+          dest="$HOME/.local/share/godot/export_templates/${GODOT_VERSION}.stable"
+          mkdir -p "$dest"
+          cp "${{ runner.temp }}/godot-templates/"* "$dest/"
+
+      - name: Put Godot on PATH
+        run: echo "${{ runner.temp }}/godot" >> "$GITHUB_PATH"
+
+      - name: Stage the release library into the project
+        # The .gdextension release entry must point INSIDE the project so the
+        # exporter packages it next to the executable (D102).
+        run: cp backend/target/release/libsolvis.so game/libsolvis.so
+
+      - name: Export the Linux executable
+        # NOTE: the CLI export path resolves against the PROJECT directory
+        # (--path game), not the CWD — pass the absolute workspace path (a
+        # relative "build/..." would look for game/build/ and fail the
+        # "export path doesn't exist" check). The preset's default
+        # export_path ("../build/solvis.x86_64") is project-relative, so
+        # editor-GUI exports land in the same repo-root build/.
+        run: |
+          mkdir -p "$GITHUB_WORKSPACE/build"
+          godot --headless --path game --export-release Linux "$GITHUB_WORKSPACE/build/solvis.x86_64"
+          chmod +x "$GITHUB_WORKSPACE/build/solvis.x86_64"
+          ls -la "$GITHUB_WORKSPACE/build/"
+
+      - name: Upload the executable
+        uses: actions/upload-artifact@v4
+        with:
+          name: solvis-linux-x86_64
+          path: |
+            ${{ github.workspace }}/build/solvis.x86_64
+            ${{ github.workspace }}/build/solvis.pck
+            ${{ github.workspace }}/build/libsolvis.so
+          if-no-files-found: error

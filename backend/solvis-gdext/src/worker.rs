@@ -177,6 +177,16 @@ impl WorkerHandle {
         self.disk.as_ref().and_then(|c| c.load_latest_for_id(id))
     }
 
+    /// Disk fallback for `state_at` keyed on the query (D103): the persisted
+    /// window for `id` whose sampled range CONTAINS `jd`, if any. A window
+    /// that misses the query must not shadow one that covers it — the
+    /// range-honest `state_at_within` gate (M11) would otherwise answer
+    /// `found:false` from the miss while another window on disk serves the
+    /// instant (the scene would hide a body the cache can actually place).
+    pub fn disk_covering_window(&self, id: i64, jd: f64) -> Option<EphemerisWindow> {
+        self.disk.as_ref().and_then(|c| c.load_covering_for_id(id, jd))
+    }
+
     /// Promote a window into the shared per-id map — the same promotion the
     /// worker's window pipeline does after a disk hit (step 3 of
     /// `process_window`, D33), so the next lookup is a map hit instead of a
@@ -190,8 +200,9 @@ impl WorkerHandle {
     /// Synchronous read of the persisted MB listing (D85): the full
     /// `COMMAND=MB` table from a previous session's disk cache, or `None`
     /// when it was never cached / the cache is unavailable. Main-thread
-    /// safe — the same pattern as [`Self::disk_window`] (the state_at disk
-    /// fallback); the file is small and the read is one-shot, not per-frame.
+    /// safe — the same pattern as [`Self::disk_covering_window`] (the
+    /// state_at disk fallback); the file is small and the read is one-shot,
+    /// not per-frame.
     pub fn disk_mb_entries(&self) -> Option<Vec<MbEntry>> {
         self.disk.as_ref().and_then(|c| load_mb_catalog(c))
     }

@@ -531,6 +531,13 @@ impl SolvisBackend {
     /// outside the data's validity period. The GDScript side
     /// (window_policy.gd `covers`) uses the identical epsilon, so the
     /// scene's visibility verdict and this flag can never disagree.
+    ///
+    /// The disk fallback is query-keyed (D103): when several windows for
+    /// `id` are persisted, the covering one wins over the widest — a miss
+    /// must not shadow a window that serves the instant. The in-memory map
+    /// keeps its first-landed window: M11's hide-and-refetch verdict for a
+    /// scrub past coverage is a scene-policy decision, not a cache-
+    /// selection one.
     #[func]
     pub fn state_at(&self, id: i64, jd: f64) -> VarDictionary {
         let mut d = VarDictionary::new();
@@ -539,16 +546,18 @@ impl SolvisBackend {
         // Map first, disk second (D35) — and promote a disk hit into the
         // shared map: state_at is on the per-frame position hot path, and
         // re-reading + re-parsing the window JSON every frame is what the
-        // promotion (cache_window) exists to prevent.
+        // promotion (cache_window) exists to prevent. The disk lookup is
+        // query-keyed (D103): a persisted window that misses `jd` must not
+        // shadow one that covers it.
         let window = self.worker.cached_window(id).or_else(|| {
-            let w = self.worker.disk_window(id)?;
+            let w = self.worker.disk_covering_window(id, jd)?;
             self.worker.cache_window(id, &w);
             Some(w)
         });
         match window {
             None => {
                 d.set("found", false);
-                d.set("message", "no window (or empty window) cached for this id");
+                d.set("message", "no cached window covers this instant for this id");
             }
             Some(w) => match w.state_at_within(jd) {
                 Some(sv) => {

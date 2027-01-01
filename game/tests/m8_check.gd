@@ -250,13 +250,15 @@ func _test_backend_provider() -> void:
 	var bview = bp.catalog_view()
 	_check(bview.size() == 11, "catalog_view() has one entry per catalog body")
 
-	# Cached window (disk cache, D35): Earth 2000-01-01..08 @1d is on disk —
-	# state_at/snapshot serve offline from it.
+	# Cached window (disk cache, D35): an Earth J2000 window is on disk —
+	# state_at/snapshot serve offline from it. The disk fallback picks a
+	# window that COVERS the query (D103): a wider non-covering window
+	# (a later live fetch) must not shadow it.
 	var st = bp.state_at(Mock.EARTH, Mock.J2000)
 	_check(st.size() == 6, "state_at returns 6 floats")
 	var dist := sqrt(float(st[0]) * float(st[0]) + float(st[1]) * float(st[1]) + float(st[2]) * float(st[2]))
 	_check(dist > 1.0e8 and dist < 2.0e8,
-		"state_at(Earth, J2000) lands Earth at ~1.5e8 km (heliocentric cache, got %.3e km)" % dist)
+		"state_at(Earth, J2000) lands Earth at ~1.5e8 km (heliocentric cache, got %d km)" % int(dist))
 	var unknown = bp.state_at(999999, Mock.J2000)
 	var zeros := true
 	for i in 6:

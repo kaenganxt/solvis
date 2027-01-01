@@ -44,6 +44,28 @@ if [ "$SKIP_RENDER" -eq 0 ] && ! command -v xvfb-run >/dev/null 2>&1; then
   exit 1
 fi
 
+# --- gate fixture cache -------------------------------------------------------
+# m8/m9's backend groups request Earth's J2000 window by exact key and expect
+# an OFFLINE disk hit (D35/D76) — on a fresh checkout the cache is empty and
+# those checks fail (measured 2027-01-02: m8 5 failures, m9 passing only via
+# m8's live-fetch warm-up). The window ships as a recorded fixture (D104)
+# under game/tests/fixtures/cache/; seed it into the backend's cache dir (D36:
+# $HOME/.cache/solvis; the HOME-unset fallback mirrors default_cache_dir())
+# ONLY when it is not already there — warm machines keep their own recordings,
+# and D103's covering-window selection makes state_at cache-content-tolerant
+# either way.
+seed_file="399__10_2000-01-01T12_00_00_2000-01-07T12_00_00_1d.json"
+if [ -n "${HOME:-}" ]; then
+  seed_dir="$HOME/.cache/solvis"
+else
+  seed_dir=".cache/solvis"
+fi
+if [ ! -e "$seed_dir/$seed_file" ]; then
+  mkdir -p "$seed_dir" || { echo "check.sh: cannot create $seed_dir" >&2; exit 1; }
+  cp "game/tests/fixtures/cache/$seed_file" "$seed_dir/" || { echo "check.sh: cannot seed $seed_file" >&2; exit 1; }
+  echo "check.sh: seeded the gate fixture cache ($seed_dir/$seed_file)"
+fi
+
 # --- step harness ------------------------------------------------------------
 results=(); n_pass=0; n_fail=0; n_skip=0
 total_start=$SECONDS

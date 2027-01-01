@@ -13,3 +13,10 @@ godot-docs/
 # Editor/OS cruft
 *.swp
 .DS_Store
+
+# Release GDExtension copied into the project for export packaging (D102):
+# CI builds it (cargo build --release) and copies it here before exporting.
+game/libsolvis.so
+
+# Exported executable output (preset export_path, relative to game/)
+build/
