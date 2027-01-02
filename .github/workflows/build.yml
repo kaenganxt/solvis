@@ -97,7 +97,13 @@ jobs:
           workspaces: backend
 
       - name: Build the release GDExtension
-        run: cargo build --release -p solvis-gdext --manifest-path backend/Cargo.toml
+        # Run from backend/: the godot-rust env wiring (GDRUST_GODOT_API_JSON →
+        # the vendored 4.8 API dumps, D6) lives in backend/.cargo/config.toml,
+        # which cargo discovers from the CWD upward — NOT from the manifest
+        # path. A repo-root --manifest-path invocation skips it and the build
+        # script dies with "GDRUST_GODOT_API_JSON ... NotPresent" (the first
+        # executable-job CI run hit exactly this). Same cd pattern as check.sh.
+        run: cd backend && cargo build --release -p solvis-gdext
 
       - name: Cache Godot binaries
         id: cache-godot

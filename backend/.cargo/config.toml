@@ -7,7 +7,11 @@
 # with `godot --dump-extension-api` / `--dump-gdextension-interface`).
 #
 # `relative = true` resolves these paths against the directory that contains
-# this `.cargo` folder (i.e. `backend/`), so `cargo build` works from any CWD.
+# this `.cargo` folder (i.e. `backend/`), so `cargo build` works from any CWD
+# inside the backend workspace. Config DISCOVERY itself walks up from the CWD
+# only — a repo-root invocation (e.g. --manifest-path) never sees this file,
+# and godot-rust's build script then fails with GDRUST_GODOT_API_JSON
+# NotPresent (hit in CI, 2027-01-02; the workflow builds with `cd backend`).
 #
 # NOTE: Do NOT enable the `double-precision` feature. The Godot 4.8 runtime
 # binary is single-precision; enabling it triggers a fatal Variant-layout
